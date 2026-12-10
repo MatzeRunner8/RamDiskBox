@@ -1,5 +1,19 @@
 # Änderungen / Changelog
 
+## 1.7.2 (Build 16)
+
+- **Netzwerkfreigaben überstehen den Neustart:** Eine Freigabe auf einem RAM-Laufwerk (z. B. `R:\`) fehlte nach dem Hochfahren. Windows legt gespeicherte Freigaben beim Start seines Server-Dienstes an; startet der vor RamDiskBox, gibt es das Laufwerk noch nicht und die Freigabe wird nicht angelegt.
+  - Im Dienstmodus merkt sich RamDiskBox die Freigaben seiner Laufwerke (Name, Pfad, Kommentar, Berechtigungen, Offline-Verfügbarkeit, zugriffsbasierte Aufzählung) und legt fehlende nach jedem Start des Server-Dienstes wieder an. Fehlt ein freigegebener Unterordner, wird er neu angelegt.
+  - Eine Freigabe, die du im Betrieb entfernst, wird vergessen. Beim Entfernen eines Laufwerks vergisst RamDiskBox auch dessen Freigaben.
+  - Das Protokoll nennt jede gemerkte, wiederhergestellte und vergessene Freigabe.
+
+**English**
+
+- **Network shares survive a restart:** a share on a RAM drive (e.g. `R:\`) was missing after boot. Windows creates saved shares when its Server service starts; if that happens before RamDiskBox, the drive does not exist yet and the share is not created.
+  - In service mode RamDiskBox remembers the shares on its drives (name, path, comment, permissions, offline availability, access-based enumeration) and recreates missing ones after every start of the Server service. A missing shared subfolder is created again.
+  - A share you remove while running is forgotten. Removing a drive also forgets its shares.
+  - The log lists every remembered, restored and forgotten share.
+
 ## 1.7.1 (Build 15)
 
 - **Keine lokalen Pfade mehr in den Programmdateien:** Die EXE-Dateien enthielten den vollständigen Pfad der Debug-Datei (PDB) auf dem Entwicklungs-PC. Jetzt steht dort nur noch der Dateiname. Am Programm selbst ändert sich nichts.

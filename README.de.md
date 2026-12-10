@@ -33,6 +33,7 @@ Voraussetzung ist [WinFsp](https://winfsp.dev). English: [README.md](README.md)
   - gilt nur, solange das Laufwerk eingehängt ist, und wird beim Aushängen (bzw. nach einem Absturz beim nächsten Start) wieder entfernt
 - **TEMP/TMP umleiten** auf ein RAM-Laufwerk, mit Rücksetzen auf den vorherigen Wert
 - **Cache verlagern:** Browser-Caches (Chrome, Edge, Firefox, Brave, Opera, Vivaldi u. a.) und Programme wie VS Code, Discord oder Steam per Verzeichnisverbindung aufs RAM-Laufwerk legen; jedes Programm und Profil bekommt einen eigenen Ordner, der bei jedem Einhängen neu angelegt wird
+- **Netzwerkfreigaben bleiben erhalten** (Dienstmodus): Freigaben auf einem RAM-Laufwerk merkt sich RamDiskBox und legt sie nach dem Hochfahren mit denselben Berechtigungen und Einstellungen wieder an. Windows selbst verliert sie, wenn sein Server-Dienst vor dem RAM-Laufwerk startet. Eine Freigabe, die du entfernst, wird nicht mehr wiederhergestellt.
 - **Zwei Betriebsarten:**
   - **Portabel:** ohne Installation; die Laufwerke gibt es, solange du angemeldet bist
   - **Windows-Dienst:** Laufwerke stehen schon vor der Anmeldung bereit und gelten für alle Benutzer

@@ -2,6 +2,7 @@
 #include <winfsp/winfsp.h>
 #include "../common/common.h"
 #include "ramfs.h"
+#include "shares.h"
 #include <mutex>
 #include <memory>
 #include <map>
@@ -34,6 +35,10 @@ struct Volume {
     unsigned long long avRetryTick = 0;  // naechster Versuch, falls das Setzen fehlschlug (0 = keiner)
     unsigned avRetries = 0;
     std::wstring avError;          // zuletzt gesetzte Defender-Meldung (wird bei Erfolg wieder geloescht)
+    // Netzwerkfreigaben: nach einem Start des Server-Dienstes erst die gemerkten wiederherstellen, dann
+    // die vorhandenen wieder merken (SyncShares)
+    std::atomic<bool> sharesPending{ true };
+    unsigned shareRetries = 0;     // (unter op)
 
     void SetError(const std::wstring& e) { std::lock_guard<std::mutex> g(state); lastError = e; }
     std::wstring GetError() { std::lock_guard<std::mutex> g(state); return lastError; }
@@ -64,6 +69,9 @@ private:
     bool SaveVolume(Volume& v, const std::wstring& path, std::wstring& err);
     void SetExclusion(Volume& v, bool on);
     void RetryStaleExclusions();
+    void SyncShares();
+    bool RestoreShares(Volume& v, const std::vector<ShareDef>& live);
+    void CaptureShares(Volume& v, const std::vector<ShareDef>& live);
     std::shared_ptr<Volume> Get(wchar_t letter);
     bool ValidateConfig(const VolumeConfig& c, wchar_t ignoreLetter, std::wstring& err);
     void LoadConfig();
@@ -88,6 +96,10 @@ private:
     std::atomic<int> clientLang_{ 0 };   // Sprache der letzten Anfrage (Lang), fuer Meldungen des Zeitgebers
     std::vector<wchar_t> staleExcl_;     // eigene Defender-Ausnahmen, deren Entfernen fehlschlug (unter mu_)
     unsigned long long staleRetryTick_ = 0;
+    // Netzwerkfreigaben (nur Zeitgeber-Thread)
+    unsigned long sharePid_ = 0;            // Prozess des Server-Dienstes beim letzten Blick (0 = lief nicht)
+    unsigned long long shareTick_ = 0, shareReadyTick_ = 0;
+    bool shareEnumWarned_ = false;
 
     // Statistik
     std::mutex statMu_;

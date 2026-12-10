@@ -537,4 +537,18 @@ std::vector<std::wstring> Ini::Sections() const
     return r;
 }
 
+std::vector<std::wstring> Ini::Keys(const wchar_t* sec) const
+{
+    std::vector<wchar_t> buf(32768);
+    DWORD n = GetPrivateProfileStringW(sec, nullptr, L"", buf.data(), (DWORD)buf.size(), path.c_str());
+    std::vector<std::wstring> r;
+    for (DWORD i = 0; i < n;) {
+        std::wstring s(&buf[i]);
+        if (s.empty()) break;
+        r.push_back(s);
+        i += (DWORD)s.size() + 1;
+    }
+    return r;
+}
+
 } // namespace rdb

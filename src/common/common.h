@@ -136,6 +136,7 @@ struct Ini {
     void DeleteSection(const wchar_t* sec) const;
     void DeleteKey(const wchar_t* sec, const wchar_t* key) const;
     std::vector<std::wstring> Sections() const;
+    std::vector<std::wstring> Keys(const wchar_t* sec) const;
 };
 
 } // namespace rdb

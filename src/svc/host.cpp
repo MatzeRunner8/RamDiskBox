@@ -2,6 +2,7 @@
 #include "host.h"
 #include "../common/version.h"
 #include <sddl.h>
+#include <lm.h>
 #include <cstdarg>
 #include <cwctype>
 #include <algorithm>
@@ -586,6 +587,149 @@ void Host::RetryStaleExclusions()
     }
 }
 
+// ----------------------------------------------------------------------- Netzwerkfreigaben
+
+static std::wstring SharesSection(wchar_t letter) { return std::wstring(L"Shares.") + letter; }
+
+struct NoCase {
+    bool operator()(const std::wstring& a, const std::wstring& b) const { return _wcsicmp(a.c_str(), b.c_str()) < 0; }
+};
+
+// Der Server-Dienst legt beim Hochfahren die gespeicherten Freigaben an. Startet er, bevor das RAM-Laufwerk
+// eingehaengt ist, fehlt die Freigabe danach. Deshalb merkt sich der Dienst die Freigaben seiner Laufwerke
+// und legt sie nach jedem (Neu-)Start des Server-Dienstes wieder an. Nur im Dienstmodus: portabel sind die
+// Laufwerke nur in der eigenen Anmeldesitzung sichtbar und lassen sich gar nicht freigeben.
+void Host::SyncShares()
+{
+    if (!serviceMode_) return;
+    unsigned long long now = GetTickCount64();
+    if (now < shareTick_) return;
+    shareTick_ = now + 10000;
+    DWORD pid = LanmanServerPid();
+    if (!pid) { sharePid_ = 0; return; }
+    if (pid != sharePid_) {
+        // Server-Dienst (neu) gestartet bzw. erster Blick nach dem Start von RamDiskBox: erst wiederherstellen,
+        // dann wieder merken. Kurz warten, bis er seine gespeicherten Freigaben selbst angelegt hat.
+        sharePid_ = pid;
+        shareReadyTick_ = now + 5000;
+        shareTick_ = shareReadyTick_;
+        std::lock_guard<std::mutex> g(mu_);
+        for (auto& [l, v] : vols_) v->sharesPending = true;
+        return;
+    }
+    if (now < shareReadyTick_) return;
+    std::vector<ShareDef> live;
+    DWORD st = EnumDiskShares(live);
+    if (st != NERR_Success) {
+        if (!shareEnumWarned_)
+            Log(L"Netzwerkfreigaben konnten nicht gelesen werden: %s", L"Could not read the network shares: %s", NetMessage(st).c_str());
+        shareEnumWarned_ = true;
+        return;
+    }
+    shareEnumWarned_ = false;
+    std::vector<std::shared_ptr<Volume>> list;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        for (auto& [l, v] : vols_) list.push_back(v);
+    }
+    bool retry = false, slow = false;
+    for (auto& v : list) {
+        std::unique_lock<std::mutex> g(v->op, std::try_to_lock);
+        if (!g.owns_lock()) { retry = true; continue; }
+        if (!v->fs) continue;
+        if (v->sharesPending) {
+            if (RestoreShares(*v, live)) {
+                v->sharesPending = false;
+                v->shareRetries = 0;
+            }
+            retry = true;   // gleich noch einmal ansehen (und dann merken)
+            if (v->shareRetries > 20) slow = true;   // nach einer Minute nur noch alle 30 s
+        } else {
+            CaptureShares(*v, live);
+        }
+    }
+    if (retry) shareTick_ = now + (slow ? 30000 : 3000);
+}
+
+// Gemerkte Freigaben des Laufwerks anlegen, die fehlen. false = spaeter noch einmal versuchen.
+bool Host::RestoreShares(Volume& v, const std::vector<ShareDef>& live)
+{
+    const wchar_t drv = v.cfg.letter;
+    std::wstring sec = SharesSection(drv);
+    std::vector<ShareDef> saved;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        for (auto& k : ini_->Keys(sec.c_str())) {
+            ShareDef d;
+            if (ShareDef::Decode(k, ini_->Get(sec.c_str(), k.c_str()), d) && d.OnDrive(drv)) saved.push_back(d);
+        }
+    }
+    bool done = true;
+    for (auto& d : saved) {
+        auto it = std::find_if(live.begin(), live.end(), [&](const ShareDef& x) { return _wcsicmp(x.name.c_str(), d.name.c_str()) == 0; });
+        if (it != live.end()) {
+            if (_wcsicmp(it->path.c_str(), d.path.c_str()) != 0 && v.shareRetries == 0)
+                Log(L"Laufwerk %c: Netzwerkfreigabe „%s“ nicht wiederhergestellt, der Name gehört inzwischen zu %s.",
+                    L"Drive %c: network share \"%s\" not restored, the name now belongs to %s.", drv, d.name.c_str(), it->path.c_str());
+            continue;   // vorhanden (vom Server-Dienst selbst angelegt oder schon wiederhergestellt)
+        }
+        std::wstring rel = d.RelPath();
+        if (!rel.empty()) v.fs->EnsureFolder(rel);   // Unterordner gibt es nach dem Hochfahren ohne Image nicht mehr
+        DWORD fe = 0;
+        DWORD st = AddShare(d, &fe);
+        if (st == NERR_Success) {
+            Log(L"Laufwerk %c: Netzwerkfreigabe „%s“ (%s) wiederhergestellt.", L"Drive %c: network share \"%s\" (%s) restored.",
+                drv, d.name.c_str(), d.path.c_str());
+            if (fe)
+                Log(L"Laufwerk %c: Einstellungen der Netzwerkfreigabe „%s“ nicht übernommen: %s",
+                    L"Drive %c: settings of network share \"%s\" not applied: %s", drv, d.name.c_str(), NetMessage(fe).c_str());
+        } else if (st == NERR_DuplicateShare) {
+            // inzwischen vom Server-Dienst selbst angelegt
+        } else if (ShareErrorTransient(st)) {
+            if (v.shareRetries == 0)
+                Log(L"Laufwerk %c: Netzwerkfreigabe „%s“ noch nicht möglich: %s (neuer Versuch folgt)",
+                    L"Drive %c: network share \"%s\" not possible yet: %s (will retry)", drv, d.name.c_str(), NetMessage(st).c_str());
+            done = false;
+        } else {
+            // dauerhaft (z. B. ungültige Berechtigungen): nicht endlos versuchen; beim nächsten Merken entfällt sie
+            Log(L"Laufwerk %c: Netzwerkfreigabe „%s“ konnte nicht wiederhergestellt werden: %s",
+                L"Drive %c: network share \"%s\" could not be restored: %s", drv, d.name.c_str(), NetMessage(st).c_str());
+        }
+    }
+    if (!done) v.shareRetries++;
+    return done;
+}
+
+// Freigaben auf dem Laufwerk merken; eine vom Benutzer entfernte Freigabe wird vergessen.
+void Host::CaptureShares(Volume& v, const std::vector<ShareDef>& live)
+{
+    const wchar_t drv = v.cfg.letter;
+    std::wstring sec = SharesSection(drv);
+    std::map<std::wstring, ShareDef, NoCase> now;
+    for (auto& d : live) {
+        if (!d.OnDrive(drv)) continue;
+        ShareDef c = d;
+        ShareFlags(c.name, c.flags);
+        now[c.name] = c;
+    }
+    std::lock_guard<std::mutex> g(mu_);
+    for (auto& k : ini_->Keys(sec.c_str())) {
+        if (now.count(k)) continue;
+        ini_->DeleteKey(sec.c_str(), k.c_str());
+        Log(L"Laufwerk %c: Netzwerkfreigabe „%s“ wurde entfernt und wird nicht mehr wiederhergestellt.",
+            L"Drive %c: network share \"%s\" was removed and will no longer be restored.", drv, k.c_str());
+    }
+    for (auto& [name, d] : now) {
+        std::wstring val = d.Encode();
+        std::wstring old = ini_->Get(sec.c_str(), name.c_str(), L"\x01");
+        if (old == val) continue;
+        ini_->Set(sec.c_str(), name.c_str(), val);
+        if (old == L"\x01")
+            Log(L"Laufwerk %c: Netzwerkfreigabe „%s“ (%s) gemerkt, sie wird nach dem Hochfahren wiederhergestellt.",
+                L"Drive %c: network share \"%s\" (%s) remembered, it will be restored after a restart.", drv, name.c_str(), d.path.c_str());
+    }
+}
+
 // ----------------------------------------------------------------------- Befehle
 
 Message Host::Handle(const Message& req, bool clientAdmin)
@@ -828,6 +972,7 @@ Message Host::CmdDelete(const Message& req)
         std::lock_guard<std::mutex> g2(mu_);
         vols_.erase(v->cfg.letter);
         ini_->DeleteSection(SectionName(v->cfg.letter).c_str());
+        ini_->DeleteSection(SharesSection(v->cfg.letter).c_str());   // Freigaben des Laufwerks nicht mehr wiederherstellen
     }
     Log(L"Laufwerk %c: entfernt.", L"Drive %c: removed.", v->cfg.letter);
     return Message::Ok();
@@ -1102,6 +1247,7 @@ void Host::TimerLoop()
             }
         }
         RetryStaleExclusions();
+        SyncShares();
         if (++tickCount % 60 == 0) PersistStats();
     }
 }

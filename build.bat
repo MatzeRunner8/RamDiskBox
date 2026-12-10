@@ -24,10 +24,10 @@ if not exist build\obj\svc\zstd\zstd_compress.obj (
       src\third_party\zstd\common\*.c src\third_party\zstd\compress\*.c src\third_party\zstd\decompress\*.c || exit /b 1
 )
 cl %CFLAGS% /I"%WINFSP%\inc" /Fobuild\obj\svc\ /Fdbuild\obj\svc\ /Fe"build\bin\RamDiskBoxSvc.exe" ^
-   src\svc\main.cpp src\svc\host.cpp src\svc\ramfs.cpp src\svc\image.cpp src\svc\import.cpp src\svc\defender.cpp src\common\common.cpp ^
+   src\svc\main.cpp src\svc\host.cpp src\svc\ramfs.cpp src\svc\image.cpp src\svc\import.cpp src\svc\defender.cpp src\svc\shares.cpp src\common\common.cpp ^
    build\obj\svc\lz4.obj build\obj\svc\lz4hc.obj build\obj\svc\zstd\*.obj build\obj\svc\svc.res ^
    /link /SUBSYSTEM:CONSOLE /MACHINE:X64 /DEBUG /PDBALTPATH:%%_PDB%% /OPT:REF /OPT:ICF /PDB:build\obj\svc\RamDiskBoxSvc.pdb /LIBPATH:"%WINFSP%\lib" winfsp-x64.lib /DELAYLOAD:winfsp-x64.dll delayimp.lib ^
-   advapi32.lib cabinet.lib user32.lib ole32.lib oleaut32.lib wbemuuid.lib || exit /b 1
+   advapi32.lib cabinet.lib user32.lib ole32.lib oleaut32.lib wbemuuid.lib netapi32.lib || exit /b 1
 
 rem ---- Kommandozeile ----
 rc /nologo /fo build\obj\ctl\ctl.res src\ctl\ctl.rc || exit /b 1
