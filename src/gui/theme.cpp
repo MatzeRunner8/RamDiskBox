@@ -251,16 +251,44 @@ LRESULT CALLBACK StatusProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DW
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-// Liste: Spaltenkopf-Schrift hell, schmaler dunkler Rahmen statt des hellen Randes
+// Farbe der Spaltenlinien in Liste und Kopfzeile
+COLORREF ColumnLineColor() { return g_dark ? RGB(58, 58, 58) : RGB(229, 229, 229); }
+
+void PaintListBuffered(HWND h);
+
+// Liste: Spaltenkopf (dunkel: Schrift hell, Trenner so dezent wie die Spaltenlinien darunter; immer: kein Trenner
+// direkt am rechten Rand), dunkel ausserdem schmaler dunkler Rahmen statt des hellen Randes
 LRESULT CALLBACK ListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
-    if (g_dark && msg == WM_NOTIFY) {
+    if (msg == WM_ERASEBKGND) return 1;   // Hintergrund zeichnet PaintListBuffered mit
+    if (msg == WM_PAINT && !wp) {
+        PaintListBuffered(h);
+        return 0;
+    }
+    if (msg == WM_NOTIFY) {
         NMHDR* nh = (NMHDR*)lp;
         if (nh->code == NM_CUSTOMDRAW && nh->hwndFrom == ListView_GetHeader(h)) {
             NMCUSTOMDRAW* cd = (NMCUSTOMDRAW*)lp;
             if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
-                SetTextColor(cd->hdc, g_pal.text);
+                if (g_dark) SetTextColor(cd->hdc, g_pal.text);
+                return CDRF_NOTIFYPOSTPAINT;
+            }
+            if (cd->dwDrawStage == CDDS_ITEMPOSTPAINT) {
+                // Trenner am rechten Rand des Eintrags (x = right-1) mit dem Hintergrund daneben uebermalen
+                RECT hc;
+                GetClientRect(nh->hwndFrom, &hc);
+                int x = cd->rc.right - 1;
+                bool edge = cd->rc.right >= hc.right - 1;
+                if (x - 3 >= cd->rc.left && (edge || g_dark)) {
+                    BitBlt(cd->hdc, x, cd->rc.top, 1, cd->rc.bottom - cd->rc.top, cd->hdc, x - 3, cd->rc.top, SRCCOPY);
+                    if (!edge) {
+                        HBRUSH br = CreateSolidBrush(ColumnLineColor());
+                        RECT l{ x, cd->rc.top, x + 1, cd->rc.bottom };
+                        FillRect(cd->hdc, &l, br);
+                        DeleteObject(br);
+                    }
+                }
                 return CDRF_DODEFAULT;
             }
         }
@@ -280,6 +308,38 @@ LRESULT CALLBACK ListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWOR
         return r;
     }
     return DefSubclassProc(h, msg, wp, lp);
+}
+
+// Liste immer ganz in einen Zwischenspeicher zeichnen (WM_PRINTCLIENT) und dort die Spaltenlinien korrigieren:
+// ThemeFixColumnLines kopiert Pixel aus Nachbarbereichen, die bei einem Teil-Neuzeichnen sonst fehlen wuerden.
+void PaintListBuffered(HWND h)
+{
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(h, &ps);
+    RECT cr;
+    GetClientRect(h, &cr);
+    if (cr.right > 0 && cr.bottom > 0 && !IsRectEmpty(&ps.rcPaint)) {
+        HDC mdc = CreateCompatibleDC(wdc);
+        HBITMAP bmp = CreateCompatibleBitmap(wdc, cr.right, cr.bottom);
+        HGDIOBJ ob = SelectObject(mdc, bmp);
+        HBRUSH bg = CreateSolidBrush(ListView_GetBkColor(h));
+        FillRect(mdc, &cr, bg);
+        DeleteObject(bg);
+        SendMessageW(h, WM_PRINTCLIENT, (WPARAM)mdc, PRF_CLIENT | PRF_ERASEBKGND);
+        ThemeFixColumnLines(h, mdc);
+        if (HWND hdr = ListView_GetHeader(h); hdr && IsWindowVisible(hdr)) {   // Kopfzeile zeichnet sich selbst
+            RECT r;
+            GetWindowRect(hdr, &r);
+            MapWindowPoints(nullptr, h, (POINT*)&r, 2);
+            ExcludeClipRect(wdc, r.left, r.top, r.right, r.bottom);
+        }
+        BitBlt(wdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+               mdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        SelectObject(mdc, ob);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+    }
+    EndPaint(h, &ps);
 }
 
 void DrawMenuBottomLine(HWND hwnd)
@@ -328,8 +388,7 @@ void ApplyControl(HWND h)
         ListView_SetBkColor(h, bk);
         ListView_SetTextBkColor(h, bk);
         ListView_SetTextColor(h, d ? g_pal.text : GetSysColor(COLOR_WINDOWTEXT));
-        if (d) SetWindowSubclass(h, ListProc, 1, 0);
-        else RemoveWindowSubclass(h, ListProc, 1);
+        SetWindowSubclass(h, ListProc, 1, 0);   // Spaltenkopf in beiden Modi, Rahmen nur dunkel
         SetWindowPos(h, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     } else if (ClassIs(h, WC_HEADERW)) {
         SetWindowTheme(h, d ? L"DarkMode_ItemsView" : nullptr, nullptr);
@@ -607,6 +666,42 @@ bool ThemeUpdate()
 }
 
 bool IsDark() { return g_dark; }
+
+// Spaltenlinien: Windows zeichnet im Explorer-Stil eigene senkrechte Linien in die Liste, im dunklen Modus
+// zwei Pixel breit (grau und blaeulich) und ein Pixel neben dem Trenner der Kopfzeile, die der letzten Spalte
+// direkt am Rahmen. Sie werden mit dem Hintergrund der jeweiligen Zeile uebermalt (aus dem freien Rand der
+// Nachbarspalte kopiert, so bleiben Auswahl und Hover erhalten) und durch eine Linie genau unter dem Trenner
+// der Kopfzeile ersetzt. Am rechten Rand entfaellt die Linie: dort wird der linke Rand der Zeile gespiegelt,
+// damit der Rahmen einer ausgewaehlten Zeile auf beiden Seiten gleich aussieht.
+void ThemeFixColumnLines(HWND list, HDC dc)
+{
+    HWND hdr = ListView_GetHeader(list);
+    if (!hdr) return;
+    RECT cr, hr;
+    GetClientRect(list, &cr);
+    GetWindowRect(hdr, &hr);
+    MapWindowPoints(nullptr, list, (POINT*)&hr, 2);
+    int top = std::max<int>(cr.top, hr.bottom), h = cr.bottom - top;
+    if (h <= 0 || cr.right - cr.left < 16) return;
+    int n = Header_GetItemCount(hdr);
+    HBRUSH br = CreateSolidBrush(ColumnLineColor());
+    for (int i = 0; i < n; i++) {
+        RECT ir;
+        if (!Header_GetItemRect(hdr, i, &ir)) continue;
+        MapWindowPoints(hdr, list, (POINT*)&ir, 2);
+        int x = ir.right;                    // Spaltengrenze; Windows zeichnet links davon (x-2, x-1)
+        if (x >= cr.right - 3) {             // letzte Spalte reicht bis an den Rahmen
+            for (int j = 0; j < 3; j++) BitBlt(dc, cr.right - 1 - j, top, 1, h, dc, cr.left + j, top, SRCCOPY);
+            continue;
+        }
+        int x0 = std::max<int>(cr.left, x - 3), w = x - x0;
+        if (w <= 0 || x + 1 + w > cr.right) continue;
+        BitBlt(dc, x0, top, w, h, dc, x + 1, top, SRCCOPY);
+        RECT l{ x - 1, top, x, cr.bottom };
+        FillRect(dc, &l, br);
+    }
+    DeleteObject(br);
+}
 const Palette& Colors() { return g_pal; }
 
 void ThemeApply(HWND top)

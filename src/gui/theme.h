@@ -32,6 +32,8 @@ void ThemeApply(HWND top);
 // Beschriftung (Static) aus-/einschalten. Im Dunkelmodus bleibt sie technisch aktiv und wird nur grau
 // gezeichnet, weil Windows deaktivierte Beschriftungen immer hell "eingepraegt" darstellt.
 void ThemeEnableLabel(HWND label, bool enable);
+// Listenansicht (Bericht): die eigenen Spaltenlinien von Windows durch saubere ersetzen (dc = ganze Liste)
+void ThemeFixColumnLines(HWND list, HDC dc);
 
 // Zuerst in Dialogprozeduren aufrufen; true = Nachricht erledigt, *result zurueckgeben.
 bool ThemeDialogMessage(HWND dlg, UINT msg, WPARAM wp, LPARAM lp, INT_PTR* result);

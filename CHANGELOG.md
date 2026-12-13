@@ -1,5 +1,13 @@
 # Änderungen / Changelog
 
+## 1.7.4 (Build 20)
+
+- **Saubere Spaltenlinien in der Liste:** Windows zeichnet im modernen Listenstil eigene Spaltenlinien. Im dunklen Modus waren sie zwei Pixel breit (grau und bläulich), saßen ein Pixel neben den Trennern der Kopfzeile, und die letzte stand doppelt neben dem rechten Rahmen. Jetzt gibt es pro Spalte eine feine Linie genau unter dem Trenner der Kopfzeile, in Liste und Kopfzeile in derselben Farbe, und keine Linie mehr am rechten Rand. Der Rahmen einer ausgewählten Zeile ist links und rechts gleich. Das gilt auch für die Liste unter **Extras → Cache verlagern**.
+
+**English**
+
+- **Clean column lines in the list:** Windows draws its own column lines in the modern list style. In dark mode they were two pixels wide (grey and bluish), sat one pixel next to the header dividers, and the last one doubled up next to the right border. Now each column has one thin line exactly below the header divider, in the same colour in the list and the header, and no line at the right edge. The frame of a selected row looks the same on both sides. This also applies to the list under **Tools → Relocate caches**.
+
 ## 1.7.3 (Build 19)
 
 - **Ruhiger Start mit Defender-Ausnahme:** Beim Hochfahren ist Windows Defender oft noch nicht bereit, wenn RamDiskBox die Laufwerke einhängt. Bisher stand dann bei jedem Start „Defender-Ausnahme nicht möglich: Fehler 0x80041001“ im Protokoll, und die Oberfläche zeigte bis zu 15 Sekunden ein Warnsymbol. Jetzt versucht RamDiskBox es in den ersten drei Minuten still alle 5 Sekunden erneut. Die Ausnahme steht damit schneller, und ins Protokoll kommt nur noch die Erfolgsmeldung. Klappt es nach drei Minuten immer noch nicht, wird es wie bisher gemeldet.
