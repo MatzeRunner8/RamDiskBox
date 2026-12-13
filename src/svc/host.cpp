@@ -65,6 +65,9 @@ std::wstring NtMessage(NTSTATUS st)
 
 static std::wstring SectionName(wchar_t letter) { return std::wstring(L"Volume.") + letter; }
 
+// So lange nach dem Start von RamDiskBox gelten voruebergehende Defender-Fehler als "Defender startet noch"
+static constexpr unsigned long long kAvQuietMs = 180000;
+
 // ----------------------------------------------------------------------- Start/Stopp
 
 bool Host::Start(bool serviceMode, std::wstring& err)
@@ -470,9 +473,16 @@ void Host::SetExclusion(Volume& v, bool on)
             recorded = !ini_->Get(L"Exclusions", key, L"").empty();
         }
         auto failed = [&](bool permanent) {
-            // Beim Hochfahren startet der Dienst oft vor Defender: spaeter erneut versuchen (15 s, 30 s,
-            // 60 s, ... hoechstens alle 5 Minuten), solange das Laufwerk eingehaengt ist. Ohne Rechte bzw.
-            // ohne Defender hilft ein neuer Versuch nicht.
+            // Beim Hochfahren startet der Dienst oft vor Defender (WMI meldet dann z. B. 0x80041001). In den
+            // ersten Minuten nach dem Start still alle 5 s erneut versuchen: kein Eintrag im Protokoll und
+            // kein Warnsymbol, solange Defender noch hochfaehrt.
+            unsigned long long now = GetTickCount64();
+            if (!permanent && v.avRetries == 0 && now - startTick_ < kAvQuietMs) {
+                v.avRetryTick = now + 5000;
+                return;
+            }
+            // Danach spaeter erneut versuchen (15 s, 30 s, 60 s, ... hoechstens alle 5 Minuten), solange das
+            // Laufwerk eingehaengt ist. Ohne Rechte bzw. ohne Defender hilft ein neuer Versuch nicht.
             if (permanent) {
                 v.avRetryTick = 0;
             } else {
@@ -837,6 +847,13 @@ Message Host::CmdList()
             kv[L"avactive"] = avActive ? L"1" : L"0";
             kv[L"compraw"] = U64(s.compRaw);
             kv[L"compstored"] = U64(s.compStored);
+            // Netzwerkfreigaben (Dienstmodus): die gemerkten entsprechen nach hoechstens 10 s den vorhandenen
+            std::wstring shares;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                for (auto& k : ini_->Keys(SharesSection(cfg.letter).c_str())) shares += (shares.empty() ? L"" : L";") + k;
+            }
+            if (!shares.empty()) kv[L"shares"] = shares;
         } else {
             kv[L"state"] = L"dismounted";
         }

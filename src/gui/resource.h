@@ -57,6 +57,7 @@
 #define IDC_STARTMIN        2011
 #define IDC_THEME           2012
 #define IDC_L_THEME         2013
+#define IDC_WARNFULL        2014
 
 // TEMP-Umleitung
 #define IDC_TEMP_DRIVE      3001

@@ -14,6 +14,7 @@ struct GuiSettings {
     std::wstring theme = L"system";   // system | light | dark
     bool trayClose = true;
     bool startMin = false;
+    bool warnFull = true;             // Hinweis im Infobereich, wenn ein Laufwerk fast voll ist
 };
 
 extern HINSTANCE g_inst;

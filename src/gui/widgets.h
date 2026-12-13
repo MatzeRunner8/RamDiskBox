@@ -14,6 +14,7 @@ constexpr wchar_t Edit = 0xE70F;
 constexpr wchar_t Settings = 0xE713;
 constexpr wchar_t CheckMark = 0xE73E;
 constexpr wchar_t Stop = 0xE71A;
+constexpr wchar_t Play = 0xE768;
 constexpr wchar_t Save = 0xE74E;
 constexpr wchar_t FolderOpen = 0xE838;
 constexpr wchar_t CompletedSolid = 0xEC61;

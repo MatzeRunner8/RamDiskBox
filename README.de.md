@@ -39,6 +39,7 @@ Voraussetzung ist [WinFsp](https://winfsp.dev). English: [README.md](README.md)
   - **Windows-Dienst:** Laufwerke stehen schon vor der Anmeldung bereit und gelten für alle Benutzer
 - **NTFS-kompatibel:** Zugriffsrechte (ACLs), alternative Datenströme, Verzeichnisverbindungen und symbolische Links, Groß-/Kleinschreibung erhalten. Auf Wunsch meldet sich das Laufwerk als „NTFS“ für Programme, die das verlangen.
 - **Statistik:** Belegung, RAM-Verbrauch, aktuelle Lese-/Schreibrate, Gesamtzähler und Spitzenwerte
+- **Warnung, wenn ein Laufwerk fast voll ist** (ab 90 % und ab 98 %) als Hinweis im Infobereich, abschaltbar
 - **Oberfläche** (Infobereich, Autostart) und **Kommandozeile** `rdbctl`
 - **Deutsch und Englisch:** Sprache automatisch nach der Windows-Anzeigesprache, in den Einstellungen umstellbar. Das gilt auch für Meldungen des Hintergrundprozesses und für `rdbctl` (`RDB_LANG=de|en` erzwingt eine Sprache).
 - **Hell und Dunkel:** folgt der Windows-Einstellung (auch beim Umschalten im laufenden Betrieb) oder fest „Hell“/„Dunkel“; bei Kontrastdesigns bleiben die Systemfarben

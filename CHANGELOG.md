@@ -1,5 +1,19 @@
 # Änderungen / Changelog
 
+## 1.7.3 (Build 19)
+
+- **Ruhiger Start mit Defender-Ausnahme:** Beim Hochfahren ist Windows Defender oft noch nicht bereit, wenn RamDiskBox die Laufwerke einhängt. Bisher stand dann bei jedem Start „Defender-Ausnahme nicht möglich: Fehler 0x80041001“ im Protokoll, und die Oberfläche zeigte bis zu 15 Sekunden ein Warnsymbol. Jetzt versucht RamDiskBox es in den ersten drei Minuten still alle 5 Sekunden erneut. Die Ausnahme steht damit schneller, und ins Protokoll kommt nur noch die Erfolgsmeldung. Klappt es nach drei Minuten immer noch nicht, wird es wie bisher gemeldet.
+- **Warnung, wenn ein Laufwerk fast voll ist:** ab 90 % Belegung und noch einmal ab 98 % als Hinweis im Infobereich, mit Prozent und freiem Platz. Ein Klick darauf öffnet das Fenster mit diesem Laufwerk. Abschaltbar unter **Extras → Einstellungen**.
+- **Netzwerkfreigaben in der Statuszeile:** Ist das ausgewählte Laufwerk freigegeben (Dienstmodus), zeigt die Statuszeile die Adresse, z. B. „freigegeben als `\\PC\R`“.
+- **Ein Knopf zum Einhängen und Aushängen:** Statt Haken und Quadrat nebeneinander, von denen immer einer ausgegraut war, gibt es in der Werkzeugleiste einen Umschaltknopf: ein grünes Dreieck („Einhängen“) für ein ausgehängtes Laufwerk, das Quadrat („Aushängen“) für ein eingehängtes. Er sitzt jetzt bei „Image speichern“ und „Öffnen“. Ausgegraute Knöpfe sind besser zu erkennen. Im Menü **Laufwerk** bleiben beide Befehle.
+
+**English**
+
+- **Quiet start with Defender exclusion:** at system startup Windows Defender is often not ready yet when RamDiskBox mounts its drives. Until now every start logged "Defender exclusion not possible: error 0x80041001", and the window showed a warning icon for up to 15 seconds. RamDiskBox now retries quietly every 5 seconds during the first three minutes. The exclusion is in place sooner, and only the success message goes to the log. If it still fails after three minutes, it is reported as before.
+- **Warning when a drive is almost full:** at 90 % usage and again at 98 % as a notification, with percentage and free space. Clicking it opens the window with that drive. Can be turned off under **Tools → Settings**.
+- **Network shares in the status bar:** if the selected drive is shared (service mode), the status bar shows its address, e.g. "shared as `\\PC\R`".
+- **One button to mount and unmount:** instead of a check mark and a square side by side, one of which was always greyed out, the toolbar has a single toggle button: a green triangle ("Mount") for an unmounted drive, the square ("Unmount") for a mounted one. It now sits next to "Save image" and "Open". Greyed-out buttons are easier to see. The **Drive** menu keeps both commands.
+
 ## 1.7.2 (Build 16)
 
 - **Netzwerkfreigaben überstehen den Neustart:** Eine Freigabe auf einem RAM-Laufwerk (z. B. `R:\`) fehlte nach dem Hochfahren. Windows legt gespeicherte Freigaben beim Start seines Server-Dienstes an; startet der vor RamDiskBox, gibt es das Laufwerk noch nicht und die Freigabe wird nicht angelegt.

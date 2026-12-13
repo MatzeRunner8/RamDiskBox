@@ -243,6 +243,13 @@ const Entry kText[S_COUNT] = {
     /* S_CD_FAILED_ITEM */ { L"%s: %s", L"%s: %s" },
     /* S_CD_DONE */ { L"%d von %d verlagert.", L"%d of %d relocated." },
     /* S_CD_RESTORED */ { L"%d von %d wiederhergestellt.", L"%d of %d restored." },
+    /* S_SD_WARNFULL */ { L"Warnen, wenn ein RAM-Laufwerk fast voll ist", L"Warn when a RAM drive is almost full" },
+    /* S_FULL_ALMOST */ { L"Laufwerk %c: ist fast voll", L"Drive %c: is almost full" },
+    /* S_FULL_ALMOST_TEXT */ { L"%d %% belegt, noch %s frei.", L"%d %% used, %s free." },
+    /* S_FULL_FULL */ { L"Laufwerk %c: ist voll", L"Drive %c: is full" },
+    /* S_FULL_FULL_TEXT */ { L"Nur noch %s frei. Neue Daten lassen sich bald nicht mehr speichern.",
+                            L"Only %s free. New data will soon fail to save." },
+    /* S_SEL_SHARED */ { L" · freigegeben als %s", L" · shared as %s" },
 };
 
 static_assert(sizeof(kText) / sizeof(kText[0]) == S_COUNT, "Texttabelle passt nicht zu enum Str");

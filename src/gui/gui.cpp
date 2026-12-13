@@ -50,14 +50,23 @@ constexpr int ID_MEMBAR = 5300;
 constexpr int ID_BTN_FIRST = 5001;
 constexpr UINT TIMER_REFRESH = 1;
 
-// Symbolleiste: Befehl, Kurzhilfe, Symbol, Farbe; Trennstriche nach den Gruppen
-const int kBtnCmd[] = { CMD_NEW, CMD_EDIT, CMD_REMOVE, CMD_MOUNT, CMD_DISMOUNT, CMD_SAVE, CMD_EXPLORE, CMD_SETTINGS };
-const Str kBtnText[] = { S_NEW, S_EDIT, S_REMOVE, S_MOUNT, S_DISMOUNT, S_SAVE, S_OPEN, S_SD_TITLE };
-const wchar_t kBtnGlyph[] = { Glyph::Add, Glyph::Edit, Glyph::Cancel, Glyph::CheckMark, Glyph::Stop, Glyph::Save,
-                              Glyph::FolderOpen, Glyph::Settings };
-const Tint kBtnTint[] = { Tint::Green, Tint::Blue, Tint::Red, Tint::Green, Tint::Gray, Tint::Blue, Tint::Amber, Tint::Gray };
-constexpr int kBtnCount = 8;
-constexpr bool kSepAfter[] = { false, false, true, false, true, false, true, false };
+// Symbolleiste: Befehl, Kurzhilfe, Symbol, Farbe; Trennstriche nach den Gruppen. Der Knopf kBtnMount schaltet
+// um: "Einhaengen" (Dreieck) fuer ein ausgehaengtes Laufwerk, sonst "Aushaengen" (Quadrat), siehe g_btnUnmount.
+const int kBtnCmd[] = { CMD_NEW, CMD_EDIT, CMD_REMOVE, CMD_MOUNT, CMD_SAVE, CMD_EXPLORE, CMD_SETTINGS };
+const Str kBtnText[] = { S_NEW, S_EDIT, S_REMOVE, S_MOUNT, S_SAVE, S_OPEN, S_SD_TITLE };
+const wchar_t kBtnGlyph[] = { Glyph::Add, Glyph::Edit, Glyph::Cancel, Glyph::Play, Glyph::Save, Glyph::FolderOpen,
+                              Glyph::Settings };
+const Tint kBtnTint[] = { Tint::Green, Tint::Blue, Tint::Red, Tint::Green, Tint::Blue, Tint::Amber, Tint::Gray };
+constexpr int kBtnCount = 7;
+constexpr int kBtnMount = 3;
+constexpr bool kSepAfter[] = { false, false, true, false, false, true, false };
+bool g_btnUnmount = false;   // Umschaltknopf zeigt gerade "Aushaengen"
+
+bool BtnAlt(int i) { return i == kBtnMount && g_btnUnmount; }
+int BtnCmd(int i) { return BtnAlt(i) ? CMD_DISMOUNT : kBtnCmd[i]; }
+Str BtnText(int i) { return BtnAlt(i) ? S_DISMOUNT : kBtnText[i]; }
+wchar_t BtnGlyph(int i) { return BtnAlt(i) ? Glyph::Stop : kBtnGlyph[i]; }
+Tint BtnTint(int i) { return BtnAlt(i) ? Tint::Gray : kBtnTint[i]; }
 
 // Spalten der Liste
 enum Col { COL_DRIVE, COL_LABEL, COL_SIZE, COL_USAGE, COL_COMP, COL_IMAGE, COL_COUNT };
@@ -522,6 +531,22 @@ void UpdateStatus()
                          Get(*kv, L"files").c_str());
                 std::wstring ls = Get(*kv, L"lastsave");
                 if (!ls.empty()) p0 += Fmt(T(S_SEL_SAVED), DisplayTime(ls).c_str());
+                std::wstring sh = Get(*kv, L"shares");   // Netzwerkfreigaben (Dienstmodus), mit ; getrennt
+                if (!sh.empty()) {
+                    static std::wstring host = [] {
+                        wchar_t b[MAX_COMPUTERNAME_LENGTH + 1] = {};
+                        DWORD n = MAX_COMPUTERNAME_LENGTH + 1;
+                        return GetComputerNameW(b, &n) ? std::wstring(b) : std::wstring();
+                    }();
+                    std::wstring names;
+                    for (size_t a = 0; a <= sh.size();) {
+                        size_t b = sh.find(L';', a);
+                        if (b == std::wstring::npos) b = sh.size();
+                        if (b > a) names += std::wstring(names.empty() ? L"" : L", ") + L"\\\\" + host + L"\\" + sh.substr(a, b - a);
+                        a = b + 1;
+                    }
+                    p0 += Fmt(T(S_SEL_SHARED), names.c_str());
+                }
             }
         }
     } else {
@@ -768,12 +793,18 @@ void UpdateButtons()
     std::wstring st = StateOf(kv);
     bool idle = g_busy == 0 && g_online;
     bool mounted = st == L"mounted";
+    bool unmount = kv && st != L"dismounted";   // eingehaengt (auch beim Speichern): Knopf zeigt "Aushaengen"
+    if (unmount != g_btnUnmount) {
+        g_btnUnmount = unmount;
+        SetWindowTextW(g_btn[kBtnMount], T(BtnText(kBtnMount)));
+        InvalidateRect(g_btn[kBtnMount], nullptr, FALSE);
+        SendMessageW(g_tip, TTM_UPDATE, 0, 0);   // sichtbare Kurzhilfe auf den neuen Text bringen
+    }
     bool en[kBtnCount] = {
         idle,                         // Neu
         idle && kv,                   // Bearbeiten
         idle && kv,                   // Entfernen
-        idle && kv && st == L"dismounted",
-        idle && kv && mounted,
+        idle && kv && (unmount ? mounted : st == L"dismounted"),   // Einhaengen/Aushaengen
         idle && kv && mounted,        // Speichern
         kv && (mounted || st == L"saving"),  // Oeffnen
         true,                         // Einstellungen
@@ -813,6 +844,57 @@ void TrayUpdate(bool add)
     }
 }
 
+// Warnung bei fast vollem Laufwerk: einmal ab 90 % und noch einmal ab 98 % Belegung. Erneut erst, wenn die
+// Belegung zwischendurch deutlich gesunken ist (unter 85 % bzw. 95 %), damit es beim Pendeln nicht dauernd meldet.
+int g_fullLevel[26] = {};       // 0 = in Ordnung, 1 = "fast voll" gemeldet, 2 = "voll" gemeldet
+wchar_t g_notifyLetter = 0;     // Laufwerk der letzten Meldung (Klick darauf waehlt es aus)
+
+void Notify(wchar_t letter, const std::wstring& title, const std::wstring& text)
+{
+    Flash(title + L": " + text);
+    if (!g_trayAdded) return;
+    g_notifyLetter = letter;
+    NOTIFYICONDATAW n = g_nid;
+    n.uFlags = NIF_INFO;
+    wcsncpy_s(n.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(n.szInfo, text.c_str(), _TRUNCATE);
+    n.dwInfoFlags = NIIF_WARNING | NIIF_LARGE_ICON;
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+void CheckFull()
+{
+    bool seen[26] = {};
+    if (g_online) {
+        for (auto& [name, kv] : g_last.sections) {
+            if (name.size() != 1 || name[0] < L'A' || name[0] > L'Z') continue;
+            int idx = name[0] - L'A';
+            std::wstring st = Get(kv, L"state");
+            unsigned long long size = ToU64(Get(kv, L"size")), used = ToU64(Get(kv, L"used"));
+            if ((st != L"mounted" && st != L"saving") || !size) continue;
+            seen[idx] = true;
+            int pct = (int)std::min<unsigned long long>(100, used * 100 / size);
+            int lvl = pct >= 98 ? 2 : pct >= 90 ? 1 : 0;
+            int& had = g_fullLevel[idx];
+            if (lvl > had) {
+                if (g_set.warnFull) {
+                    std::wstring free = FormatSize(size > used ? size - used : 0);
+                    if (lvl == 2) Notify(name[0], Fmt(T(S_FULL_FULL), name[0]), Fmt(T(S_FULL_FULL_TEXT), free.c_str()));
+                    else Notify(name[0], Fmt(T(S_FULL_ALMOST), name[0]), Fmt(T(S_FULL_ALMOST_TEXT), pct, free.c_str()));
+                }
+                had = lvl;
+            } else if (had == 2 && pct < 95) {
+                had = pct >= 85 ? 1 : 0;
+            } else if (had == 1 && pct < 85) {
+                had = 0;
+            }
+        }
+    }
+    // ausgehaengt oder entfernt: beim naechsten Einhaengen wieder von vorn
+    if (g_online)
+        for (int i = 0; i < 26; i++) if (!seen[i]) g_fullLevel[i] = 0;
+}
+
 void Refresh()
 {
     Message req, resp;
@@ -826,6 +908,7 @@ void Refresh()
     UpdateStatus();
     UpdateButtons();
     if (g_trayAdded) TrayUpdate(false);
+    CheckFull();
 }
 
 // ----------------------------------------------------------------------- Menue
@@ -898,7 +981,7 @@ void ApplyLanguage()
     HMENU old = GetMenu(g_main);
     SetMenu(g_main, BuildMenu());
     if (old) DestroyMenu(old);
-    for (int i = 0; i < kBtnCount; i++) SetWindowTextW(g_btn[i], T(kBtnText[i]));
+    for (int i = 0; i < kBtnCount; i++) SetWindowTextW(g_btn[i], T(BtnText(i)));
     g_ioW = 0;
     SetColumns();
     UpdateList();
@@ -1434,7 +1517,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
             CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, g_inst, nullptr);
         for (int i = 0; i < kBtnCount; i++) {
-            g_btn[i] = CreateWindowExW(0, L"BUTTON", T(kBtnText[i]), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            g_btn[i] = CreateWindowExW(0, L"BUTTON", T(BtnText(i)), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 0, 0, 10, 10, hwnd, (HMENU)(INT_PTR)(ID_BTN_FIRST + i), g_inst, nullptr);
             ToolButtonAttach(g_btn[i]);
             TTTOOLINFOW ti{ sizeof ti };
@@ -1473,7 +1556,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DRAWITEMSTRUCT* di = (DRAWITEMSTRUCT*)lp;
         int i = (int)di->CtlID - ID_BTN_FIRST;
         if (i >= 0 && i < kBtnCount) {
-            ToolButtonDraw(di, kBtnGlyph[i], TintColor(kBtnTint[i]));
+            ToolButtonDraw(di, BtnGlyph(i), TintColor(BtnTint(i)));
             return TRUE;
         }
         break;
@@ -1548,7 +1631,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id >= ID_BTN_FIRST && id < ID_BTN_FIRST + kBtnCount) id = kBtnCmd[id - ID_BTN_FIRST];
+        if (id >= ID_BTN_FIRST && id < ID_BTN_FIRST + kBtnCount) id = BtnCmd(id - ID_BTN_FIRST);
         OnCommand(id);
         return 0;
     }
@@ -1560,7 +1643,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (nh->code == TTN_GETDISPINFOW) {
             NMTTDISPINFOW* di = (NMTTDISPINFOW*)lp;
             for (int i = 0; i < kBtnCount; i++)
-                if ((HWND)di->hdr.idFrom == g_btn[i]) di->lpszText = (LPWSTR)T(kBtnText[i]);
+                if ((HWND)di->hdr.idFrom == g_btn[i]) di->lpszText = (LPWSTR)T(BtnText(i));
             return 0;
         }
         if (nh->hwndFrom == g_list && nh->code == NM_CUSTOMDRAW) return ListCustomDraw((NMLVCUSTOMDRAW*)lp);
@@ -1628,6 +1711,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case NIN_SELECT:
         case NIN_KEYSELECT:
             ShowMain();
+            break;
+        case NIN_BALLOONUSERCLICK:   // Klick auf die Warnung "fast voll": Fenster mit diesem Laufwerk
+            ShowMain();
+            if (g_notifyLetter) SelectLetter(g_notifyLetter);
+            UpdateStatus();
             break;
         case WM_CONTEXTMENU:
         case WM_RBUTTONUP:
@@ -1706,6 +1794,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         g_set.theme = ThemeModeName(ParseThemeMode(ini.Get(L"GUI", L"Theme", L"system")));
         g_set.trayClose = ToBool(ini.Get(L"GUI", L"TrayClose", L"1"), true);
         g_set.startMin = ToBool(ini.Get(L"GUI", L"StartMinimized", L"0"), false);
+        g_set.warnFull = ToBool(ini.Get(L"GUI", L"WarnFull", L"1"), true);
         SetLanguage(g_set.lang.c_str());
     }
 

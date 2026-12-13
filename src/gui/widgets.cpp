@@ -329,7 +329,7 @@ void ToolButtonDraw(const DRAWITEMSTRUCT* di, wchar_t glyph, COLORREF color)
         RoundFill(dc, rc, Scale(h, 8), c);
     }
     int px = (rc.bottom - rc.top) * 3 / 5;
-    DrawGlyph(dc, glyph, rc, px, color, disabled ? 64 : 255);
+    DrawGlyph(dc, glyph, rc, px, color, disabled ? 100 : 255);   // deaktiviert blasser, aber gut erkennbar
     if ((di->itemState & ODS_FOCUS) && !(di->itemState & ODS_NOFOCUSRECT)) {
         RECT f = rc;
         InflateRect(&f, -Scale(h, 2), -Scale(h, 2));

@@ -34,6 +34,7 @@ void SaveGuiSettings()
     ini.Set(L"GUI", L"Theme", g_set.theme);
     ini.Set(L"GUI", L"TrayClose", g_set.trayClose ? L"1" : L"0");
     ini.Set(L"GUI", L"StartMinimized", g_set.startMin ? L"1" : L"0");
+    ini.Set(L"GUI", L"WarnFull", g_set.warnFull ? L"1" : L"0");
 }
 
 std::wstring Fmt(const wchar_t* fmt, ...)
@@ -525,6 +526,7 @@ static INT_PTR CALLBACK SetProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetText(dlg, IDC_AUTOSTART, T(S_SD_AUTOSTART));
         SetText(dlg, IDC_STARTMIN, T(S_SD_STARTMIN));
         SetText(dlg, IDC_TRAYCLOSE, T(S_SD_TRAYCLOSE));
+        SetText(dlg, IDC_WARNFULL, T(S_SD_WARNFULL));
         SetText(dlg, IDC_L_LANG, T(S_SD_LANG));
         SetText(dlg, IDC_L_THEME, T(S_SD_THEME));
         SetText(dlg, IDOK, T(S_BTN_OK));
@@ -532,6 +534,7 @@ static INT_PTR CALLBACK SetProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         Check(dlg, IDC_AUTOSTART, IsAutostart());
         Check(dlg, IDC_STARTMIN, g_set.startMin);
         Check(dlg, IDC_TRAYCLOSE, g_set.trayClose);
+        Check(dlg, IDC_WARNFULL, g_set.warnFull);
         HWND cb = GetDlgItem(dlg, IDC_LANG);   // Reihenfolge: auto, de, en
         SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)T(S_LANG_AUTO));
         SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"Deutsch");
@@ -580,6 +583,7 @@ static INT_PTR CALLBACK SetProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             if (Checked(dlg, IDC_AUTOSTART) != IsAutostart()) SetAutostart(Checked(dlg, IDC_AUTOSTART));
             g_set.startMin = Checked(dlg, IDC_STARTMIN);
             g_set.trayClose = Checked(dlg, IDC_TRAYCLOSE);
+            g_set.warnFull = Checked(dlg, IDC_WARNFULL);
             LRESULT li = SendDlgItemMessageW(dlg, IDC_LANG, CB_GETCURSEL, 0, 0);
             std::wstring lang = li == 1 ? L"de" : li == 2 ? L"en" : L"auto";
             if (lang != g_set.lang) {

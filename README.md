@@ -26,6 +26,7 @@ Requires [WinFsp](https://winfsp.dev). Deutsch: [README.de.md](README.de.md)
 - Portable mode (no installation) or Windows service (drives available before sign-in, for all users)
 - NTFS-compatible: ACLs, alternate data streams, junctions and symbolic links, case preserving; optionally reports "NTFS" to programs that require it
 - Statistics: usage, RAM, current throughput, lifetime counters and peaks
+- Notification when a drive is almost full (at 90 % and 98 %), can be turned off
 - GUI (notification area, autostart) and command line `rdbctl`
 - German and English, chosen automatically from the Windows display language and switchable in the settings; this also covers background-process messages and `rdbctl` (`RDB_LANG=de|en` forces a language)
 - Light and dark mode: follows the Windows setting (also when it changes while running) or fixed light/dark; high-contrast themes keep the system colors
