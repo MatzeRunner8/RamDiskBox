@@ -22,7 +22,7 @@
 //   /launch              nach stiller Installation oeffnen
 //   /lang=de|en          Sprache (sonst Windows-Anzeigesprache)
 //   /uninstall [/quiet] [/purge]   entfernen; /purge loescht auch Einstellungen, Protokoll und Images
-// Intern: /elevated, /confirmed, /waitpid=N, /startmenu=0|1, /desktop=0|1, /delgui=PFAD
+// Intern: /elevated, /confirmed, /waitpid=N, /startmenu=0|1, /desktop=0|1, /delgui=PFAD, /keepgui
 // Exitcodes: 0 ok, 1 Fehler, 2 abgebrochen, 3 WinFsp fehlt
 #include "../common/common.h"
 #include "../common/version.h"
@@ -33,7 +33,9 @@
 #include <shobjidl.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <sddl.h>
 #include <tlhelp32.h>
+#include <algorithm>
 #include <cwctype>
 #include <cstring>
 #include <string>
@@ -68,7 +70,7 @@ struct Options {
     wstring dir, lang, delGui;
     bool allUsers = true, startMenu = true, desktop = false, autostart = false, autostartSet = false;
     bool launch = true, launchSet = false, quiet = false, uninstall = false, elevated = false, confirmed = false, purge = false;
-    bool userSet = false;
+    bool userSet = false, keepGui = false;
     DWORD waitPid = 0;
 };
 
@@ -80,7 +82,9 @@ struct Installed {
 HINSTANCE g_inst;
 bool g_quiet;
 Options* g_opt;
-bool g_guiWasRunning = false;
+bool g_guiWasRunning = false, g_guiHidden = false;   // Oberflaechen, die das Setup beendet hat
+wstring g_guiExe;
+std::vector<BYTE> g_self;   // Inhalt dieser EXE (wird zu Uninstall.exe)
 
 // ----------------------------------------------------------------------- Hilfen
 
@@ -130,6 +134,52 @@ wstring SelfPath()
     return wstring(b, n);
 }
 
+// Liegt TEMP auf einem RAM-Laufwerk, startet z. B. winget dieses Setup von dort, und mit dem Dienst verschwindet das
+// Laufwerk samt dieser EXE. Von ihr laesst sich dann nichts mehr nachladen: vorher alles im Arbeitsspeicher festhalten.
+void HoldImage()
+{
+    const HANDLE self = GetCurrentProcess();
+    HANDLE token;
+    if (OpenProcessToken(self, TOKEN_ADJUST_PRIVILEGES, &token)) {
+        TOKEN_PRIVILEGES p{ 1, { { {}, SE_PRIVILEGE_ENABLED } } };
+        if (LookupPrivilegeValueW(nullptr, SE_INC_WORKING_SET_NAME, &p.Privileges[0].Luid)) AdjustTokenPrivileges(token, FALSE, &p, 0, nullptr, nullptr);
+        CloseHandle(token);
+    }
+    BYTE* const base = (BYTE*)GetModuleHandleW(nullptr);
+    const size_t size = ((IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew))->OptionalHeader.SizeOfImage;
+    SIZE_T lo = 0, hi = 0;
+    if (GetProcessWorkingSetSize(self, &lo, &hi)) SetProcessWorkingSetSize(self, lo + size + (4 << 20), std::max<SIZE_T>(hi, lo + size + (16 << 20)));
+    MEMORY_BASIC_INFORMATION mi;
+    for (BYTE* p = base; p < base + size && VirtualQuery(p, &mi, sizeof mi); p = (BYTE*)mi.BaseAddress + mi.RegionSize) {
+        if (mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) continue;
+        if (VirtualLock(mi.BaseAddress, mi.RegionSize)) continue;
+        for (size_t i = 0; i < mi.RegionSize; i += 4096) (void)((volatile BYTE*)mi.BaseAddress)[i];   // wenigstens einmal laden
+    }
+}
+
+bool ReadSelf()
+{
+    HANDLE h = CreateFileW(SelfPath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::vector<BYTE> data(GetFileSize(h, nullptr));
+    DWORD n = 0;
+    const bool ok = ReadFile(h, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size() && n;
+    const DWORD e = GetLastError();
+    CloseHandle(h);
+    if (ok) g_self = std::move(data);
+    SetLastError(e);
+    return ok;
+}
+
+// Datei im Temp-Ordner des Benutzers auf dem Systemlaufwerk. %TEMP% taugt dafuer nicht: Das kann auf einem
+// RAM-Laufwerk liegen, das gleich verschwindet.
+wstring LocalTemp(const wstring& name)
+{
+    const wstring dir = Join(KnownFolder(FOLDERID_LocalAppData), L"Temp");
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return Join(dir, name);
+}
+
 bool IsElevated()
 {
     HANDLE t;
@@ -170,15 +220,15 @@ void OpenUrl(const wchar_t* url) { ShellExecuteW(nullptr, L"open", L"explorer.ex
 
 // ----------------------------------------------------------------------- laufende Teile
 
-// Prozesse, deren Programmdatei im Ordner liegt (ausser diesem Setup)
-std::vector<wstring> ProcessesIn(const wstring& dir)
+// Prozesse, deren Programmdatei im Ordner liegt (ausser diesem Setup und dem Prozess except)
+std::vector<wstring> ProcessesIn(const wstring& dir, DWORD except = 0)
 {
     std::vector<wstring> r;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return r;
     PROCESSENTRY32W pe{ sizeof pe };
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-        if (pe.th32ProcessID == GetCurrentProcessId()) continue;
+        if (pe.th32ProcessID == GetCurrentProcessId() || pe.th32ProcessID == except) continue;
         HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
         if (!p) continue;
         wchar_t path[MAX_PATH * 4];
@@ -190,14 +240,14 @@ std::vector<wstring> ProcessesIn(const wstring& dir)
     return r;
 }
 
-bool WaitNotRunning(const wstring& dir, HWND owner)
+bool WaitNotRunning(const wstring& dir, HWND owner, DWORD except = 0)
 {
     for (;;) {
-        std::vector<wstring> run = ProcessesIn(dir);
+        std::vector<wstring> run = ProcessesIn(dir, except);
         if (run.empty()) return true;
         if (g_quiet) {   // still: kurz warten, dann aufgeben
-            for (int i = 0; i < 40 && !ProcessesIn(dir).empty(); i++) Sleep(250);
-            return ProcessesIn(dir).empty();
+            for (int i = 0; i < 40 && !ProcessesIn(dir, except).empty(); i++) Sleep(250);
+            return ProcessesIn(dir, except).empty();
         }
         wstring list;
         for (auto& n : run) list += L"\n  " + n;
@@ -215,15 +265,17 @@ bool CloseGuis(const wstring& onlyDir)
         Ctx& c = *(Ctx*)lp;
         wchar_t cls[128];
         if (!GetClassNameW(h, cls, 128) || _wcsicmp(cls, c.cls.c_str()) != 0) return TRUE;
-        if (!c.dir.empty()) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(h, &pid);
-            HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            wchar_t path[MAX_PATH * 4];
-            DWORD n = ARRAYSIZE(path);
-            bool in = p && QueryFullProcessImageNameW(p, 0, path, &n) && InDir(path, c.dir);
-            if (p) CloseHandle(p);
-            if (!in) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        wchar_t path[MAX_PATH * 4];
+        DWORD n = ARRAYSIZE(path);
+        const bool known = p && QueryFullProcessImageNameW(p, 0, path, &n);
+        if (p) CloseHandle(p);
+        if (!c.dir.empty() && !(known && InDir(path, c.dir))) return TRUE;
+        if (known && g_guiExe.empty()) {
+            g_guiExe = path;
+            g_guiHidden = !IsWindowVisible(h);
         }
         c.found.push_back(h);
         return TRUE;
@@ -238,14 +290,26 @@ bool CloseGuis(const wstring& onlyDir)
     return !ctx.found.empty();
 }
 
-struct HostInfo { bool running = false, service = false; wstring version, exe; int mounted = 0; };
+// Nichts installiert bzw. entfernt: beendete Oberflaeche wieder oeffnen, wie sie war
+void ReopenGui()
+{
+    if (!g_guiExe.empty() && Exists(g_guiExe))
+        ShellExecuteW(nullptr, nullptr, g_guiExe.c_str(), g_guiHidden ? L"/tray" : nullptr, ParentDir(g_guiExe).c_str(), SW_SHOWNORMAL);
+    g_guiExe.clear();
+}
+
+// silent: laeuft, gibt aber keine Auskunft (antwortet nicht oder verweigert sie)
+struct HostInfo { bool running = false, service = false, silent = false; wstring version, exe; int mounted = 0; };
 
 HostInfo QueryHost()
 {
     HostInfo h;
     Message req, resp;
     req.cmd = L"LIST";
-    if (!PipeCall(req, resp, nullptr, 2000)) return h;
+    if (!PipeCall(req, resp, nullptr, 5000)) {
+        h.silent = GetLastError() != ERROR_FILE_NOT_FOUND;
+        return h;
+    }
     h.running = true;
     h.service = resp.Get(L"mode") == L"service";
     h.version = resp.Get(L"version");
@@ -257,14 +321,27 @@ HostInfo QueryHost()
     return h;
 }
 
-// Portablen Hintergrundprozess geordnet beenden (haengt aus und speichert Images wie eingestellt)
-bool QuitPortable()
+int AskLose(HWND owner, const wstring& why)
 {
-    Message q, r;
-    q.cmd = L"QUIT";
-    PipeCall(q, r, nullptr, 10000);
-    for (int i = 0; i < 1200 && ServiceReachable(); i++) Sleep(250);
-    return !ServiceReachable();
+    return Box(owner, TrF(L"%s\n\nTrotzdem fortfahren? Nicht gespeicherter Inhalt geht dann verloren.",
+                          L"%s\n\nContinue anyway? Contents that are not saved will then be lost.", why.c_str()),
+               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+}
+
+// Portablen Hintergrundprozess geordnet beenden (haengt aus und speichert Images wie eingestellt). Laesst sich ein
+// Image nicht speichern, laeuft er weiter, ausser der Benutzer nimmt den Verlust in Kauf. false = laeuft noch.
+bool QuitPortable(HWND owner, wstring& err)
+{
+    return QuitHost([owner](const wstring& why) { return !g_quiet && AskLose(owner, why) == IDYES; }, err);
+}
+
+// Dienst: ebenso, solange er noch laeuft. false = abgebrochen (Grund ist angezeigt), die Laufwerke sind wieder da
+bool UnmountDrives(HWND owner)
+{
+    wstring err;
+    if (UnmountBeforeStop([owner](const wstring& why) { return !g_quiet && AskLose(owner, why) == IDYES; }, err)) return true;
+    if (!g_quiet) Box(owner, err + L"\n\n" + Tr(L"Der Vorgang wurde abgebrochen.", L"The operation was cancelled."), MB_OK | MB_ICONWARNING);
+    return false;
 }
 
 bool ServiceExists()
@@ -277,29 +354,62 @@ bool ServiceExists()
     return s != nullptr;
 }
 
-// Dienst anhalten (er haengt die Laufwerke aus und speichert die Images); bis zu 10 Minuten
-void StopService()
+// Dienst anhalten (er haengt die Laufwerke aus und speichert die Images). Solange er Fortschritt meldet, bis zu
+// einer Stunde, sonst eine Minute. true = er ist beendet oder nicht eingerichtet; wasRunning = er lief vorher.
+bool StopService(bool* wasRunning = nullptr)
 {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return;
+    if (!scm) return false;
     SC_HANDLE s = OpenServiceW(scm, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    bool stopped = !s && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
     if (s) {
         SERVICE_STATUS ss{};
-        if (ControlService(s, SERVICE_CONTROL_STOP, &ss) || GetLastError() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
-            unsigned long long end = GetTickCount64() + 600000;
-            while (QueryServiceStatus(s, &ss) && ss.dwCurrentState != SERVICE_STOPPED && GetTickCount64() < end) Sleep(250);
+        if (wasRunning) *wasRunning = QueryServiceStatus(s, &ss) && ss.dwCurrentState != SERVICE_STOPPED;
+        bool asked = false;
+        DWORD state = 0, check = 0;
+        unsigned long long end = GetTickCount64() + 60 * 60000, quietEnd = GetTickCount64() + 60000;
+        for (;;) {
+            if (!asked) asked = ControlService(s, SERVICE_CONTROL_STOP, &ss) != FALSE;   // beim Starten nimmt er noch nichts an
+            if (!QueryServiceStatus(s, &ss)) break;
+            if (ss.dwCurrentState == SERVICE_STOPPED) { stopped = true; break; }
+            const unsigned long long now = GetTickCount64();
+            if (ss.dwCurrentState != state || ss.dwCheckPoint != check) {
+                state = ss.dwCurrentState;
+                check = ss.dwCheckPoint;
+                quietEnd = now + 60000;
+            }
+            if (now >= end || now >= quietEnd) break;
+            Sleep(250);
         }
         CloseServiceHandle(s);
     }
     CloseServiceHandle(scm);
+    return stopped;
 }
 
-// Befehl ausfuehren und Ausgabe (UTF-8 oder Konsole) einsammeln; Rueckgabe Exitcode oder -1
+// Dienst nach einer gescheiterten Aktualisierung wieder starten (ohne darauf zu warten)
+void StartServiceAgain()
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    SC_HANDLE s = scm ? OpenServiceW(scm, kServiceName, SERVICE_START) : nullptr;
+    if (s) {
+        StartServiceW(s, 0, nullptr);
+        CloseServiceHandle(s);
+    }
+    if (scm) CloseServiceHandle(scm);
+}
+
+// Frist fuer "RamDiskBoxSvc install/uninstall"; das Programm begrenzt seine Wartezeiten selbst
+constexpr DWORD kSvcToolMs = 150 * 60000;
+
+// Befehl ausfuehren und Ausgabe (UTF-8 oder Konsole) einsammeln; Rueckgabe Exitcode oder -1. timeoutMs gilt fuer
+// Ausgabe und Programm zusammen; danach laeuft es weiter (es speichert vielleicht noch), out nennt den Grund.
 int RunCapture(const wstring& cmdLine, wstring& out, DWORD timeoutMs)
 {
     SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
     HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    out.clear();
+    if (!CreatePipe(&rd, &wr, &sa, 0)) { out = Win32Message(GetLastError()); return -1; }
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     STARTUPINFOW si{ sizeof si };
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -309,14 +419,23 @@ int RunCapture(const wstring& cmdLine, wstring& out, DWORD timeoutMs)
     PROCESS_INFORMATION pi{};
     wstring cmd = cmdLine;
     BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    DWORD err = GetLastError();
     CloseHandle(wr);
-    if (!ok) { CloseHandle(rd); return -1; }
+    if (!ok) { CloseHandle(rd); out = Win32Message(err); return -1; }
     std::string bytes;
-    char buf[4096];
-    DWORD n;
-    while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n) bytes.append(buf, n);
+    const unsigned long long end = GetTickCount64() + timeoutMs;
+    bool ended = false, timeout = false;
+    for (;;) {   // nie blockierend lesen: Ein weiterer Prozess kann die Ausgabe geerbt haben und offen halten
+        char buf[4096];
+        DWORD avail = 0, n = 0;
+        if (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail) {
+            if (ReadFile(rd, buf, std::min<DWORD>(avail, sizeof buf), &n, nullptr) && n) { bytes.append(buf, n); continue; }
+        }
+        if (ended) break;
+        if (GetTickCount64() >= end) { timeout = true; break; }
+        ended = WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0;   // danach noch einmal lesen, was uebrig ist
+    }
     CloseHandle(rd);
-    WaitForSingleObject(pi.hProcess, timeoutMs);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
@@ -325,20 +444,19 @@ int RunCapture(const wstring& cmdLine, wstring& out, DWORD timeoutMs)
     out.assign(wl, L'\0');
     if (wl) MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), out.data(), wl);
     out = Trim(out);
+    if (timeout) {
+        out += wstring(out.empty() ? L"" : L"\n") + Tr(L"Keine Antwort innerhalb der Frist.", L"No answer within the time limit.");
+        return -1;
+    }
     return (int)code;
 }
 
 // ----------------------------------------------------------------------- Dateien
 
-// Ressource als Datei schreiben (ueber .new und Umbenennen). Ist die alte Datei in Benutzung (z. B. eine
+// Programmdatei schreiben (ueber .new und Umbenennen). Ist die alte Datei in Benutzung (z. B. eine
 // Oberflaeche in einer anderen Sitzung), wird sie beiseite umbenannt; Windows erlaubt das bei laufenden EXEs.
-bool ExtractFile(int id, const wstring& target, DWORD& size, DWORD& err)
+bool WriteProgram(const void* data, DWORD size, const wstring& target, DWORD& err)
 {
-    HRSRC r = FindResourceW(g_inst, MAKEINTRESOURCEW(id), RT_RCDATA);
-    HGLOBAL g = r ? LoadResource(g_inst, r) : nullptr;
-    const void* data = g ? LockResource(g) : nullptr;
-    size = r ? SizeofResource(g_inst, r) : 0;
-    if (!data || !size) { err = ERROR_RESOURCE_DATA_NOT_FOUND; return false; }
     wstring tmp = target + L".new";
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) { err = GetLastError(); return false; }
@@ -362,14 +480,37 @@ bool ExtractFile(int id, const wstring& target, DWORD& size, DWORD& err)
     return false;
 }
 
-// Reste frueherer Aktualisierungen (*.old-*) entfernen
+bool ExtractFile(int id, const wstring& target, DWORD& size, DWORD& err)
+{
+    HRSRC r = FindResourceW(g_inst, MAKEINTRESOURCEW(id), RT_RCDATA);
+    HGLOBAL g = r ? LoadResource(g_inst, r) : nullptr;
+    const void* data = g ? LockResource(g) : nullptr;
+    size = r ? SizeofResource(g_inst, r) : 0;
+    if (!data || !size) { err = ERROR_RESOURCE_DATA_NOT_FOUND; return false; }
+    return WriteProgram(data, size, target, err);
+}
+
+// Steht hier schon RamDiskBox? Nur dann gehoert der Ordner uns.
+bool HasProgram(const wstring& dir) { return Exists(Join(dir, kGuiExe)) && Exists(Join(dir, kSvcExe)); }
+
+// Reste frueherer Aktualisierungen entfernen: nur <eigenes Programm>.old-<Ziffern>, wie WriteProgram sie anlegt
 void CleanOldFiles(const wstring& dir)
 {
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW(Join(dir, L"*.old-*").c_str(), &fd);
-    if (f == INVALID_HANDLE_VALUE) return;
-    do DeleteFileW(Join(dir, fd.cFileName).c_str()); while (FindNextFileW(f, &fd));
-    FindClose(f);
+    if (!HasProgram(dir)) return;
+    for (const wchar_t* name : { kGuiExe, kSvcExe, L"rdbctl.exe", kUninstName }) {
+        const wstring prefix = wstring(name) + L".old-";
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW(Join(dir, prefix + L"*").c_str(), &fd);
+        if (f == INVALID_HANDLE_VALUE) continue;
+        do {
+            const wstring n = fd.cFileName;   // der Treffer kann auch ueber den 8.3-Namen zustande kommen
+            if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || n.size() <= prefix.size() ||
+                _wcsnicmp(n.c_str(), prefix.c_str(), prefix.size()) != 0 ||
+                n.find_first_not_of(L"0123456789", prefix.size()) != wstring::npos) continue;
+            DeleteFileW(Join(dir, n).c_str());
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
 }
 
 bool DeleteTree(const wstring& dir)
@@ -497,6 +638,38 @@ Installed FindInstalled()
     return r;
 }
 
+// Legt RamDiskBox etwas mit diesem Namen in seinem Ordner an? Auch Reste einer Aktualisierung (.new, .old-...)
+bool OwnName(const wstring& name)
+{
+    const wstring n = name.substr(0, std::min(name.rfind(L".old-"), name.rfind(L".new")));
+    for (auto& f : kFiles) if (SamePath(n, f.name)) return true;
+    for (auto f : kUserDataFiles) if (SamePath(n, f)) return true;
+    return SamePath(n, kUninstName) || SamePath(n, kMachineMarker) || SamePath(n, L"Images");
+}
+
+// Zielordner fuer die Installation. RamDiskBox bekommt ihn fuer sich allein, denn bei "alle Benutzer" aendert das Setup
+// seine Rechte: Es bleibt bei dem Ordner der eingetragenen Installation, dem Standardordner, einem neuen oder leeren und
+// einem, in dem nur RamDiskBox liegt (auch bloss dessen Daten). Bei fremdem Inhalt kommt ein eigener Unterordner dazu.
+wstring OwnDir(const wstring& dir, bool allUsers)
+{
+    const Installed inst = FindInstalled();
+    if ((inst.found && SamePath(inst.dir, dir)) || SamePath(dir, DefaultDir(allUsers))) return dir;
+    bool any = false, foreign = false;
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            any = true;
+            foreign |= !OwnName(fd.cFileName);
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    const bool known = HasProgram(dir) || Exists(Join(dir, kConfigFile)) || SamePath(dir.substr(dir.find_last_of(L'\\') + 1), kAppName);
+    if (!any || (known && !foreign) || (HasProgram(dir) && !allUsers)) return dir;
+    return OwnDir(Join(dir, kAppName), allUsers);
+}
+
 LSTATUS Register(const Options& o, DWORD sizeKb)
 {
     HKEY k;
@@ -537,7 +710,22 @@ int Fail(HWND owner, const wstring& what, DWORD err)
 // Die eigentliche Arbeit; bei "alle Benutzer" im erhoehten Prozess
 int DoInstall(const Options& o, HWND owner)
 {
-    if (o.allUsers) StopService();   // Aktualisierung: Dienst gibt Laufwerke und Programmdatei frei
+    if (g_self.empty() && !ReadSelf()) return Fail(owner, SelfPath(), GetLastError());
+    struct Restart {
+        bool on = false;
+        ~Restart() { if (on) StartServiceAgain(); }
+    } restart;   // scheitert es unterwegs, laeuft der Dienst danach wieder
+    if (o.allUsers) {   // Aktualisierung: Dienst gibt Laufwerke und Programmdatei frei
+        if (!UnmountDrives(owner)) return EXIT_CANCELLED;
+        if (!StopService(&restart.on)) {
+            if (!g_quiet)
+                Box(owner, Tr(L"Der RamDiskBox-Dienst ließ sich nicht beenden, vielleicht speichert er noch ein großes Image. "
+                              L"Es wurde nichts installiert. Bitte später noch einmal versuchen.",
+                              L"The RamDiskBox service could not be stopped, it may still be saving a large image. "
+                              L"Nothing was installed. Please try again later."), MB_OK | MB_ICONERROR);
+            return EXIT_FAILED;
+        }
+    }
     int r = SHCreateDirectoryExW(nullptr, o.dir.c_str(), nullptr);
     if (r != ERROR_SUCCESS && r != ERROR_ALREADY_EXISTS && r != ERROR_FILE_EXISTS) return Fail(owner, o.dir, r);
     // Der Dienst laeuft als SYSTEM aus diesem Ordner: Benutzer duerfen ihn nicht veraendern koennen
@@ -551,11 +739,12 @@ int DoInstall(const Options& o, HWND owner)
         if (!ExtractFile(f.id, target, size, err)) return Fail(owner, target, err);
         total += size;
     }
-    wstring un = Join(o.dir, kUninstName), self = SelfPath();
-    if (!SamePath(self, un) && !CopyFileW(self.c_str(), un.c_str(), FALSE)) return Fail(owner, un, GetLastError());
-    WIN32_FILE_ATTRIBUTE_DATA fa{};
-    if (GetFileAttributesExW(un.c_str(), GetFileExInfoStandard, &fa)) total += fa.nFileSizeLow;
+    wstring un = Join(o.dir, kUninstName);
+    DWORD err = 0;
+    if (!SamePath(SelfPath(), un) && !WriteProgram(g_self.data(), (DWORD)g_self.size(), un, err)) return Fail(owner, un, err);
+    total += (DWORD)g_self.size();
 
+    bool serviceOk = true;
     wstring marker = Join(o.dir, kMachineMarker);
     if (o.allUsers) {
         HANDLE h = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -570,13 +759,15 @@ int DoInstall(const Options& o, HWND owner)
         if (!ProtectDir(data)) return Fail(owner, data, GetLastError() ? GetLastError() : ERROR_ACCESS_DENIED);
         CreateDirectoryW(Join(data, L"Images").c_str(), nullptr);
         // Dienst einrichten bzw. auf diesen Ordner umstellen und starten
+        restart.on = false;
         wstring out;
-        int code = RunCapture(L"\"" + Join(o.dir, kSvcExe) + L"\" install", out, 600000);
-        if (code != 0) {
+        int code = RunCapture(L"\"" + Join(o.dir, kSvcExe) + L"\" install", out, kSvcToolMs);
+        if (code != 0) {   // Eintrag unter "Apps" trotzdem anlegen, damit sich alles wieder entfernen laesst
+            serviceOk = false;
             if (!g_quiet)
-                Box(owner, TrF(L"Der Windows-Dienst konnte nicht eingerichtet werden (Code %d).\n\n%s",
-                               L"The Windows service could not be set up (code %d).\n\n%s", code, out.c_str()), MB_OK | MB_ICONERROR);
-            return EXIT_FAILED;
+                Box(owner, TrF(L"Die Programme sind installiert, der Windows-Dienst läuft aber nicht (Code %d).\n\n%s",
+                               L"The programs are installed, but the Windows service is not running (code %d).\n\n%s", code, out.c_str()),
+                    MB_OK | MB_ICONERROR);
         }
     } else {
         DeleteFileW(marker.c_str());
@@ -587,12 +778,12 @@ int DoInstall(const Options& o, HWND owner)
     LSTATUS s = Register(o, total / 1024);
     if (s != ERROR_SUCCESS) return Fail(owner, wstring(o.allUsers ? L"HKLM\\" : L"HKCU\\") + kUninstKey, s);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    return EXIT_OK;
+    return serviceOk ? EXIT_OK : EXIT_FAILED;
 }
 
-// Startet diese EXE (oder eine Kopie); mit wait wird gewartet (Fenster bleibt bedienbar gezeichnet).
-// -1 = nicht gestartet (z. B. UAC abgelehnt)
-int RunSelf(const wstring& exe, const wstring& args, bool elevate, bool wait, HWND owner)
+// Startet diese EXE (oder eine Kopie) und wartet auf ihr Ende (Fenster bleibt bedienbar gezeichnet) oder, wenn
+// angegeben, auf das Zeichen done; Ergebnis ist der Exitcode bzw. 0. -1 = nicht gestartet (z. B. UAC abgelehnt)
+int RunSelf(const wstring& exe, const wstring& args, bool elevate, HANDLE done, HWND owner)
 {
     SHELLEXECUTEINFOW sei{ sizeof sei };
     sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
@@ -601,19 +792,19 @@ int RunSelf(const wstring& exe, const wstring& args, bool elevate, bool wait, HW
     sei.lpFile = exe.c_str();
     sei.lpParameters = args.c_str();
     sei.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&sei)) return -1;
-    DWORD code = 0;
-    if (wait && sei.hProcess) {
-        while (MsgWaitForMultipleObjects(1, &sei.hProcess, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
-            MSG m;
-            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) return -1;
+    HANDLE hs[2] = { sei.hProcess, done };
+    const DWORD n = done ? 2 : 1;
+    while (MsgWaitForMultipleObjects(n, hs, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + n) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
         }
-        GetExitCodeProcess(sei.hProcess, &code);
     }
-    if (sei.hProcess) CloseHandle(sei.hProcess);
+    DWORD code = 0;
+    if (!done || WaitForSingleObject(done, 0) != WAIT_OBJECT_0) GetExitCodeProcess(sei.hProcess, &code);
+    CloseHandle(sei.hProcess);
     return (int)code;
 }
 
@@ -623,8 +814,18 @@ int InstallWithElevation(HWND owner, const Options& o)
     wstring args = L"/elevated /dir=\"" + o.dir + L"\" /startmenu=" + (o.startMenu ? L"1" : L"0") +
                    L" /desktop=" + (o.desktop ? L"1" : L"0") + L" /lang=" + LangCode(CurrentLanguage());
     if (g_quiet) args += L" /quiet";
-    int r = RunSelf(SelfPath(), args, true, true, owner);
-    return r < 0 ? EXIT_CANCELLED : r;
+    wstring exe = SelfPath(), copy;
+    if (!Exists(exe)) {   // lag auf einem RAM-Laufwerk der eben beendeten portablen Instanz
+        copy = exe = LocalTemp(L"RamDiskBox-Setup-" + std::to_wstring(GetCurrentProcessId()) + L".exe");
+        DWORD err = ERROR_FILE_NOT_FOUND;
+        if (g_self.empty() || !WriteProgram(g_self.data(), (DWORD)g_self.size(), copy, err)) return Fail(owner, copy, err);
+    }
+    int r = RunSelf(exe, args, true, nullptr, owner);
+    if (!copy.empty()) DeleteFileW(copy.c_str());
+    if (r == -1) return EXIT_CANCELLED;
+    if ((r < 0 || r > EXIT_NOWINFSP) && !g_quiet)   // abgestuerzt oder von aussen beendet
+        Box(owner, TrF(L"Die Installation wurde unerwartet beendet (Code 0x%08X).", L"The installation ended unexpectedly (code 0x%08X).", r), MB_OK | MB_ICONERROR);
+    return r;
 }
 
 // Vorpruefungen ohne Rechte (Rueckfragen hier, nicht im erhoehten Prozess). false = nicht installieren.
@@ -659,7 +860,15 @@ bool Prepare(const Options& o, HWND owner, int& exitCode)
         return false;
     }
     HostInfo h = QueryHost();
-    if (h.running && !h.service) {
+    if (h.silent) {
+        if (!g_quiet && Box(owner, Tr(L"RamDiskBox läuft, gibt aber gerade keine Auskunft über seine Laufwerke. Für die Installation wird es beendet: "
+                                      L"Die RAM-Laufwerke werden ausgehängt, Images wie eingestellt gespeichert. "
+                                      L"Inhalte ohne Image-Datei gehen verloren.\n\nFortfahren?",
+                                      L"RamDiskBox is running, but currently gives no information about its drives. It is stopped for the installation: "
+                                      L"the RAM drives are unmounted, images are saved as configured. "
+                                      L"Contents without an image file are lost.\n\nContinue?"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return false;
+    } else if (h.running && !h.service) {
         if (!g_quiet && Box(owner, TrF(L"Es läuft bereits ein RamDiskBox-Hintergrundprozess ohne Dienst (Version %s, %d Laufwerk(e) eingehängt).\n\n"
                                        L"Er wird für die Installation beendet: Die RAM-Laufwerke werden ausgehängt, Images wie eingestellt gespeichert. "
                                        L"Inhalte ohne Image-Datei gehen verloren.\n\nFortfahren?",
@@ -668,13 +877,6 @@ bool Prepare(const Options& o, HWND owner, int& exitCode)
                                        L"Contents without an image file are lost.\n\nContinue?",
                                        h.version.c_str(), h.mounted), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             return false;
-        g_guiWasRunning |= CloseGuis(L"");
-        if (!QuitPortable()) {
-            if (!g_quiet) Box(owner, Tr(L"Der laufende Hintergrundprozess ließ sich nicht beenden.", L"The running background process could not be stopped."),
-                              MB_OK | MB_ICONERROR);
-            exitCode = EXIT_FAILED;
-            return false;
-        }
     } else if (h.running && h.service && o.allUsers && h.mounted > 0) {
         if (!g_quiet && Box(owner, TrF(L"Der RamDiskBox-Dienst läuft mit %d eingehängten Laufwerk(en). Für die Aktualisierung wird er kurz beendet: "
                                        L"Die Laufwerke werden ausgehängt (Images wie eingestellt gespeichert) und danach wieder eingehängt. "
@@ -683,6 +885,16 @@ bool Prepare(const Options& o, HWND owner, int& exitCode)
                                        L"the drives are unmounted (images saved as configured) and mounted again afterwards. "
                                        L"Contents without an image file are lost.\n\nContinue?", h.mounted), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             return false;
+    }
+    if ((h.running && !h.service) || (h.silent && !ServiceExists())) {
+        g_guiWasRunning |= CloseGuis(L"");
+        wstring err;
+        if (!QuitPortable(owner, err)) {
+            if (!g_quiet) Box(owner, TrF(L"Der laufende Hintergrundprozess ließ sich nicht beenden.\n\n%s", L"The running background process could not be stopped.\n\n%s",
+                                         err.c_str()), MB_OK | MB_ICONERROR);
+            exitCode = EXIT_FAILED;
+            return false;
+        }
     }
     g_guiWasRunning |= CloseGuis(o.dir);
     if (!o.allUsers && !WaitNotRunning(o.dir, owner)) return false;
@@ -774,6 +986,8 @@ void OnInstall(HWND h)
         return;
     }
     o.allUsers = Checked(h, IDC_ALLUSERS);
+    o.dir = OwnDir(o.dir, o.allUsers);
+    SetDlgItemTextW(h, IDC_DIR, o.dir.c_str());
     o.startMenu = Checked(h, IDC_STARTMENU);
     o.desktop = Checked(h, IDC_DESKTOP);
     o.autostart = Checked(h, IDC_AUTOSTART);
@@ -909,6 +1123,9 @@ void SelfDeleteTempCopy()
     if (IsElevated()) MoveFileExW(self.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 }
 
+// Zeichen von Schritt 2 an Schritt 1 (Prozess pid)
+wstring DoneName(DWORD pid) { return L"Local\\RamDiskBox-Uninstall-" + std::to_wstring(pid); }
+
 int Uninstall(Options& o)
 {
     wstring self = SelfPath();
@@ -923,6 +1140,28 @@ int Uninstall(Options& o)
                                          L"Remove RamDiskBox?\n\nMounted RAM drives are unmounted, images are saved as configured. "
                                          L"Contents without an image file are lost."), MB_YESNO | MB_ICONQUESTION) != IDYES)
             return EXIT_CANCELLED;
+        // Zeigen TEMP oder Programm-Caches noch auf ein RAM-Laufwerk? Das weiss die Oberflaeche.
+        wstring out;
+        const int redirects = Exists(exe) ? RunCapture(L"\"" + exe + L"\" /redirects", out, 15000) : 0;
+        o.keepGui = redirects != 0;   // darin steht, was vorher eingestellt war
+        if (!g_quiet && (redirects < 0 || redirects > 3)) {
+            if (Box(nullptr, Tr(L"Es ließ sich nicht feststellen, ob TEMP/TMP oder der Cache von Programmen noch auf ein RAM-Laufwerk umgeleitet sind. "
+                                L"Ohne RamDiskBox fehlte dieses Ziel; zurücksetzen lässt es sich in RamDiskBox unter „Extras“.\n\nTrotzdem jetzt entfernen?",
+                                L"It could not be determined whether TEMP/TMP or program caches are still redirected to a RAM drive. "
+                                L"Without RamDiskBox this target would be missing; it can be reset in RamDiskBox under \"Tools\".\n\nRemove it now anyway?"),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+                return EXIT_CANCELLED;
+        } else if (!g_quiet && redirects) {
+            const bool temp = (redirects & 1) != 0, cache = (redirects & 2) != 0;
+            if (Box(nullptr, TrF(L"%s noch auf ein RAM-Laufwerk umgeleitet. Ohne RamDiskBox fehlt dieses Ziel.\n\n"
+                                 L"Bitte zuerst in RamDiskBox unter „Extras“ zurücksetzen. Trotzdem jetzt entfernen?",
+                                 L"%s still redirected to a RAM drive. Without RamDiskBox this target is missing.\n\n"
+                                 L"Please reset this in RamDiskBox under \"Tools\" first. Remove it now anyway?",
+                                 temp && cache ? Tr(L"TEMP/TMP und der Cache von Programmen sind", L"TEMP/TMP and program caches are")
+                                 : temp ? Tr(L"TEMP/TMP ist", L"TEMP/TMP is") : Tr(L"Der Cache von Programmen ist", L"The cache of some programs is")),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+                return EXIT_CANCELLED;
+        }
         wstring data = o.allUsers ? MachineDataDir() : o.dir;
         bool haveData = o.allUsers ? Exists(data) : (Exists(Join(o.dir, kConfigFile)) || Exists(Join(o.dir, L"Images")));
         if (!g_quiet && haveData)
@@ -931,55 +1170,83 @@ int Uninstall(Options& o)
                                        L"Also delete the drive settings, the log and the image files?\n\n%s\n\n"
                                        L"With \"No\" they are kept for a later installation.", data.c_str()),
                           MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
-        CloseGuis(o.dir);
-        wchar_t tmp[MAX_PATH];
-        GetTempPathW(MAX_PATH, tmp);
-        wstring copy = TrF(L"%s%s%lu.exe", L"%s%s%lu.exe", tmp, kTempPrefix, GetCurrentProcessId());
+        const wstring name = kTempPrefix + std::to_wstring(GetCurrentProcessId()) + L".exe";
+        wstring copy = LocalTemp(name);
         if (!CopyFileW(self.c_str(), copy.c_str(), FALSE)) {
-            if (!g_quiet) Box(nullptr, copy + L"\n" + Win32Message(GetLastError()), MB_OK | MB_ICONERROR);
+            wchar_t tmp[MAX_PATH];
+            GetTempPathW(MAX_PATH, tmp);
+            copy = Join(tmp, name);
+            if (!CopyFileW(self.c_str(), copy.c_str(), FALSE)) {
+                if (!g_quiet) Box(nullptr, copy + L"\n" + Win32Message(GetLastError()), MB_OK | MB_ICONERROR);
+                return EXIT_FAILED;
+            }
+        }
+        // Ob wirklich entfernt wird, entscheidet sich erst in Schritt 2 (Laufwerke speichern, Dienst beenden). Er gibt dann
+        // dieses Zeichen und wartet auf das Ende von Schritt 1, dessen EXE im Programmordner liegt.
+        SECURITY_ATTRIBUTES sa{ sizeof sa };
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr);
+        HANDLE done = CreateEventW(&sa, TRUE, FALSE, DoneName(GetCurrentProcessId()).c_str());
+        const DWORD doneErr = GetLastError();
+        LocalFree(sa.lpSecurityDescriptor);
+        if (!done) {
+            DeleteFileW(copy.c_str());
+            if (!g_quiet) Box(nullptr, Win32Message(doneErr), MB_OK | MB_ICONERROR);
             return EXIT_FAILED;
         }
+        CloseGuis(o.dir);
         wstring args = L"/uninstall /confirmed /dir=\"" + o.dir + L"\" /waitpid=" + std::to_wstring(GetCurrentProcessId()) +
                        L" /lang=" + LangCode(CurrentLanguage());
         if (g_quiet) args += L" /quiet";
         if (o.purge) {
             args += L" /purge";
-            if (o.allUsers && Exists(UserGuiDir())) args += L" /delgui=\"" + UserGuiDir() + L"\"";
+            if (o.keepGui) args += L" /keepgui";
+            else if (o.allUsers && Exists(UserGuiDir())) args += L" /delgui=\"" + UserGuiDir() + L"\"";
         }
-        if (RunSelf(copy, args, o.allUsers && !IsElevated(), false, nullptr) < 0) {
-            DeleteFileW(copy.c_str());
-            return EXIT_CANCELLED;
+        const int r = RunSelf(copy, args, o.allUsers && !IsElevated(), done, nullptr);
+        CloseHandle(done);
+        if (r == EXIT_OK) {
+            SetAutostart(exe, false);   // Autostart des angemeldeten Benutzers
+            return EXIT_OK;
         }
-        SetAutostart(exe, false);   // Autostart des angemeldeten Benutzers
-        return EXIT_OK;
+        if (r == -1) DeleteFileW(copy.c_str());
+        ReopenGui();
+        return r == -1 ? EXIT_CANCELLED : r;
     }
 
-    // Schritt 2 (Temp-Kopie, bei "alle Benutzer" erhoeht): warten, bis Uninstall.exe beendet ist
-    if (o.waitPid) {
-        HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, o.waitPid);
-        if (p) { WaitForSingleObject(p, 15000); CloseHandle(p); }
-    }
+    // Schritt 2 (Temp-Kopie, bei "alle Benutzer" erhoeht)
     std::vector<wstring> failed;
     if (o.allUsers) {
         // Dienst beenden (haengt aus und speichert) und entfernen
+        if (!UnmountDrives(nullptr)) { SelfDeleteTempCopy(); return EXIT_CANCELLED; }
         wstring out;
-        int code = RunCapture(L"\"" + Join(o.dir, kSvcExe) + L"\" uninstall", out, 900000);
+        int code = RunCapture(L"\"" + Join(o.dir, kSvcExe) + L"\" uninstall discard", out, kSvcToolMs);
         if (code != 0 && ServiceExists()) failed.push_back(TrF(L"Dienst %s: %s", L"Service %s: %s", kServiceName, out.c_str()));
     } else {
         HostInfo h = QueryHost();
         bool ours = h.running && !h.service && (h.exe.empty() ? !ProcessesIn(o.dir).empty() : InDir(h.exe, o.dir));
-        if (ours) QuitPortable();
+        wstring err;
+        if (ours && !QuitPortable(nullptr, err)) {
+            if (!g_quiet) Box(nullptr, TrF(L"Der laufende Hintergrundprozess ließ sich nicht beenden. Es wurde nichts entfernt.\n\n%s",
+                                           L"The running background process could not be stopped. Nothing was removed.\n\n%s", err.c_str()), MB_OK | MB_ICONERROR);
+            SelfDeleteTempCopy();
+            return EXIT_FAILED;
+        }
     }
     CloseGuis(o.dir);
-    if (!WaitNotRunning(o.dir, nullptr)) { SelfDeleteTempCopy(); return EXIT_CANCELLED; }
+    if (!WaitNotRunning(o.dir, nullptr, o.waitPid)) { SelfDeleteTempCopy(); return EXIT_CANCELLED; }
+    if (o.waitPid) {   // ab hier wird entfernt: Schritt 1 darf enden, und Uninstall.exe wird frei
+        HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, o.waitPid);
+        if (HANDLE done = OpenEventW(EVENT_MODIFY_STATE, FALSE, DoneName(o.waitPid).c_str())) { SetEvent(done); CloseHandle(done); }
+        if (p) { WaitForSingleObject(p, 15000); CloseHandle(p); }
+    }
     auto remove = [&](const wstring& f) {
         if (!DeleteFileW(f.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
             failed.push_back(f);
     };
+    CleanOldFiles(o.dir);   // solange die Programme noch zeigen, dass der Ordner uns gehoert
     for (auto& f : kFiles) remove(Join(o.dir, f.name));
     remove(Join(o.dir, kUninstName));
     remove(Join(o.dir, kMachineMarker));
-    CleanOldFiles(o.dir);
     for (int all = 0; all < 2; ++all)
         for (int desk = 0; desk < 2; ++desk) {
             wstring lnk = LinkPath(all != 0, desk != 0);
@@ -1004,11 +1271,11 @@ int Uninstall(Options& o)
         if (o.purge && !gui.empty() && NormalizeDir(gui) && SamePath(gui.substr(gui.find_last_of(L'\\') + 1), kAppName) && Exists(gui))
             DeleteTree(gui);
     } else if (o.purge) {
-        for (auto f : kUserDataFiles) remove(Join(o.dir, f));
+        for (auto f : kUserDataFiles) if (!o.keepGui || wcscmp(f, kGuiConfigFile) != 0) remove(Join(o.dir, f));
         wstring img = Join(o.dir, L"Images");
         if (Exists(img) && !DeleteTree(img)) failed.push_back(img);
     }
-    if (!RemoveDirectoryW(o.dir.c_str()) && !o.purge && Exists(o.dir)) kept = o.dir;   // fremde oder eigene Daten bleiben
+    if (!RemoveDirectoryW(o.dir.c_str()) && (!o.purge || o.keepGui) && Exists(o.dir)) kept = o.dir;   // fremde oder eigene Daten bleiben
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     if (!g_quiet) {
         if (failed.empty()) {
@@ -1059,6 +1326,7 @@ Options ParseArgs()
         else if (Arg(a, L"launch", &v)) { o.launch = v != L"0"; o.launchSet = true; }
         else if (Arg(a, L"uninstall")) o.uninstall = true;
         else if (Arg(a, L"purge")) o.purge = true;
+        else if (Arg(a, L"keepgui")) o.keepGui = true;
         else if (Arg(a, L"elevated")) o.elevated = true;
         else if (Arg(a, L"confirmed")) o.confirmed = true;
         else if (Arg(a, L"waitpid", &v)) o.waitPid = wcstoul(v.c_str(), nullptr, 10);
@@ -1075,6 +1343,10 @@ Options ParseArgs()
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
     g_inst = inst;
+    HoldImage();
+    ReadSelf();   // misslingt es, meldet DoInstall den Grund
+    wchar_t sys[MAX_PATH];
+    if (GetSystemDirectoryW(sys, MAX_PATH)) SetCurrentDirectoryW(sys);   // sonst haelt das Setup den Ordner offen, aus dem es startet
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     INITCOMMONCONTROLSEX icc{ sizeof icc, ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&icc);
@@ -1090,7 +1362,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         r = Uninstall(o);
     } else if (o.elevated) {   // vom Dialog mit runas gestartet: nur installieren, Ergebnis als Exitcode
         o.allUsers = true;
-        r = NormalizeDir(o.dir) ? DoInstall(o, nullptr) : EXIT_FAILED;
+        r = EXIT_FAILED;
+        if (NormalizeDir(o.dir)) {
+            o.dir = OwnDir(o.dir, true);
+            r = DoInstall(o, nullptr);
+        }
     } else if (o.quiet) {
         Installed found = FindInstalled();
         if (found.found && !o.userSet) o.allUsers = found.allUsers;
@@ -1099,14 +1375,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         // Autostart: ohne Dienst noetig; bei einer Aktualisierung den bisherigen Zustand behalten
         if (!o.autostartSet)
             o.autostart = !o.allUsers || Lower(RunValue()).find(Lower(Join(o.dir, kGuiExe))) != wstring::npos;
-        if (!NormalizeDir(o.dir)) r = EXIT_FAILED;
-        else if (Prepare(o, nullptr, r)) {
-            r = InstallWithElevation(nullptr, o);
-            if (r == EXIT_OK) Finish(o);
-        }
+        if (!NormalizeDir(o.dir)) { CoUninitialize(); return EXIT_FAILED; }
+        o.dir = OwnDir(o.dir, o.allUsers);
+        if (Prepare(o, nullptr, r)) r = InstallWithElevation(nullptr, o);
+        if (r == EXIT_OK) Finish(o); else ReopenGui();
     } else {
         r = (int)DialogBoxParamW(inst, MAKEINTRESOURCEW(IDD_SETUP), nullptr, SetupProc, 0);
-        if (r == EXIT_OK) Finish(o);
+        if (r == EXIT_OK) Finish(o); else ReopenGui();
     }
     CoUninitialize();
     return r;

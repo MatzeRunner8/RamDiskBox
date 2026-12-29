@@ -242,7 +242,7 @@ LRESULT CALLBACK MemBarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 COLORREF TintColor(Tint t)
 {
-    bool d = IsDark();
+    bool d = OnDarkGround();
     switch (t) {
     case Tint::Green: return d ? RGB(76, 194, 108) : RGB(30, 145, 66);
     case Tint::Red: return d ? RGB(236, 112, 102) : RGB(196, 52, 44);
@@ -325,7 +325,7 @@ void ToolButtonDraw(const DRAWITEMSTRUCT* di, wchar_t glyph, COLORREF color)
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
     if (!disabled && (pressed || hot)) {
-        COLORREF c = dark ? (pressed ? RGB(74, 74, 74) : RGB(56, 56, 56)) : (pressed ? RGB(200, 200, 200) : RGB(225, 225, 225));
+        COLORREF c = OnDarkGround() ? (pressed ? RGB(74, 74, 74) : RGB(56, 56, 56)) : (pressed ? RGB(200, 200, 200) : RGB(225, 225, 225));
         RoundFill(dc, rc, Scale(h, 8), c);
     }
     int px = (rc.bottom - rc.top) * 3 / 5;

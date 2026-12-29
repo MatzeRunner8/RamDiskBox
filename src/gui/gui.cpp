@@ -8,7 +8,9 @@
 #include <shlwapi.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <atomic>
 #include <thread>
+#include <memory>
 #include <functional>
 #include <cstdarg>
 #include <climits>
@@ -35,13 +37,15 @@ enum : UINT {
     WM_APP_SHOW,
     WM_APP_REFRESH,
     WM_APP_FITCOLS,   // neu am Ende: wWinMain schickt WM_APP_SHOW als Zahl (WM_APP + 3)
+    WM_APP_LIST,      // Antwort auf Refresh()
 };
 
 enum : int {
     CMD_NEW = 40001, CMD_EDIT, CMD_REMOVE, CMD_MOUNT, CMD_DISMOUNT, CMD_SAVE, CMD_SAVEAS, CMD_EXPLORE,
     CMD_TEMP, CMD_SETTINGS, CMD_LOG, CMD_RECONNECT, CMD_QUITPORTABLE, CMD_RESETSTATS,
     CMD_ABOUT, CMD_KOFI, CMD_EXIT, CMD_SHOW, CMD_REFRESH, CMD_STATS, CMD_CACHE,
-    CMD_TRAY_TOGGLE = 41000,   // + Buchstabe
+    CMD_TRAY_MOUNT = 41000,    // + Buchstabe
+    CMD_TRAY_DISMOUNT = 41128, // + Buchstabe
 };
 
 constexpr int ID_LIST = 5100;
@@ -90,6 +94,7 @@ std::vector<int> g_sepX;          // x-Positionen der Trennstriche in der Symbol
 std::vector<RowInfo> g_rows;      // Belegung je Zeile (fuer den gezeichneten Balken)
 std::vector<ForeignDrive> g_foreign;
 int g_userW[COL_COUNT] = {};      // von Hand gezogene Breite in DIP, 0 = automatisch
+int g_trackFrom = 0;              // Breite der Spalte beim Anfassen ihrer Grenze
 int g_colMinSum = 0;              // Summe der Mindestbreiten (fuer die Mindestgroesse des Fensters)
 bool g_fitPosted = false;
 bool g_inFit = false;             // FitColumns setzt gerade Breiten (HDN_ITEMCHANGED nicht beantworten)
@@ -136,14 +141,17 @@ void RunAsync(const Message& req, const std::wstring& busy, std::function<void(J
     Job* j = new Job;
     j->req = req;
     j->done = std::move(done);
+    j->err = Win32Message(ERROR_NOT_ENOUGH_MEMORY);   // gilt, falls unten der Speicher ausgeht
     g_busy++;
     g_busyText = busy;
     UpdateButtons();
     UpdateStatus();
-    std::thread([j] {
-        j->ok = PipeCall(j->req, j->resp, &j->err, 30 * 60 * 1000);
-        PostMessageW(g_main, WM_APP_JOBDONE, 0, (LPARAM)j);
-    }).detach();
+    try {
+        std::thread([j] {
+            try { j->ok = PipeCall(j->req, j->resp, &j->err, kJobTimeoutMs); } catch (const std::exception&) {}
+            PostMessageW(g_main, WM_APP_JOBDONE, 0, (LPARAM)j);
+        }).detach();
+    } catch (const std::exception&) { PostMessageW(g_main, WM_APP_JOBDONE, 0, (LPARAM)j); }   // kein Thread moeglich
 }
 
 void Flash(const std::wstring& text)
@@ -298,9 +306,16 @@ void FitColumns(int avail = -1)
             w[c] = pref[c];
             if (ws && !g_userW[c] && kCols[c].weight) w[c] = std::min(cap[c], pref[c] + extra * kCols[c].weight / ws);
         }
-    } else if (avail >= sm) {   // zu schmal: jede Spalte anteilig Richtung Minimum
-        long long give = sp - sm, have = avail - sm;
-        for (int c = 0; c < COL_COUNT; c++) w[c] = mn[c] + (int)(give ? (pref[c] - mn[c]) * have / give : 0);
+    } else if (avail >= sm) {   // zu schmal: anteilig Richtung Minimum, von Hand gezogene Spalten erst zuletzt
+        long long cut = sp - avail;
+        for (bool user : { false, true }) {
+            long long give = 0;
+            for (int c = 0; c < COL_COUNT; c++) if ((g_userW[c] != 0) == user) give += pref[c] - mn[c];
+            const long long keep = std::max(0LL, give - cut);
+            for (int c = 0; c < COL_COUNT; c++)
+                if ((g_userW[c] != 0) == user) w[c] = mn[c] + (int)(give ? (pref[c] - mn[c]) * keep / give : 0);
+            cut -= give - keep;
+        }
     } else {
         for (int c = 0; c < COL_COUNT; c++) w[c] = mn[c];   // nur hier ein waagerechter Rollbalken
     }
@@ -489,6 +504,7 @@ LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd)
         bar.right = bar.left + barW;
         bar.bottom = bar.top + barH;
         bool dark = IsDark();
+        const COLORREF textColor = ListTextColor(dc, std::max<int>(1, cell.left + S(3)), (cell.top + cell.bottom) / 2);   // vor dem Balken
         if (barW > 0) {
             HBRUSH track = CreateSolidBrush(dark ? RGB(62, 62, 62) : RGB(222, 222, 222));
             FillRect(dc, &bar, track);
@@ -501,7 +517,7 @@ LRESULT ListCustomDraw(NMLVCUSTOMDRAW* cd)
         }
         RECT tr{ barW ? bar.right + S(8) : cell.left + S(6), cell.top, cell.right - S(4), cell.bottom };
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, dark ? Colors().text : GetSysColor(COLOR_WINDOWTEXT));
+        SetTextColor(dc, textColor);
         DrawTextW(dc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         return CDRF_DODEFAULT;
     }
@@ -531,8 +547,10 @@ void UpdateStatus()
                          Get(*kv, L"files").c_str());
                 std::wstring ls = Get(*kv, L"lastsave");
                 if (!ls.empty()) p0 += Fmt(T(S_SEL_SAVED), DisplayTime(ls).c_str());
-                std::wstring sh = Get(*kv, L"shares");   // Netzwerkfreigaben (Dienstmodus), mit ; getrennt
-                if (!sh.empty()) {
+                // Netzwerkfreigaben (Dienstmodus), mit ; getrennt: vorhandene und noch nicht wiederhergestellte
+                for (bool waiting : { false, true }) {
+                    std::wstring sh = Get(*kv, waiting ? L"shareswaiting" : L"shares");
+                    if (sh.empty()) continue;
                     static std::wstring host = [] {
                         wchar_t b[MAX_COMPUTERNAME_LENGTH + 1] = {};
                         DWORD n = MAX_COMPUTERNAME_LENGTH + 1;
@@ -545,7 +563,7 @@ void UpdateStatus()
                         if (b > a) names += std::wstring(names.empty() ? L"" : L", ") + L"\\\\" + host + L"\\" + sh.substr(a, b - a);
                         a = b + 1;
                     }
-                    p0 += Fmt(T(S_SEL_SHARED), names.c_str());
+                    p0 += Fmt(T(waiting ? S_SEL_SHAREWAIT : S_SEL_SHARED), names.c_str());
                 }
             }
         }
@@ -895,20 +913,47 @@ void CheckFull()
         for (int i = 0; i < 26; i++) if (!seen[i]) g_fullLevel[i] = 0;
 }
 
+struct ListResult { Message resp; bool ok = false, timeout = false; };
+std::atomic<bool> g_listRunning{ false };
+bool g_listAgain = false;       // waehrend der Abfrage kam eine weitere Anforderung
+int g_listTimeouts = 0;         // so oft hintereinander keine rechtzeitige Antwort
+
+// Zustand der Laufwerke im Hintergrund abfragen; ApplyList uebernimmt die Antwort. Es laeuft immer nur eine Abfrage.
 void Refresh()
 {
-    Message req, resp;
-    req.cmd = L"LIST";
-    std::wstring err;
-    g_online = PipeCall(req, resp, &err, 2000);
-    if (g_online) g_last = resp;
-    else g_last = Message();
+    if (g_listRunning.exchange(true)) { g_listAgain = true; return; }
+    try {
+        auto r = std::make_unique<ListResult>();
+        std::thread([p = r.get()] {
+            p->timeout = true;   // gilt, falls der Speicher ausgeht: letzten Stand behalten
+            try {
+                Message req;
+                req.cmd = L"LIST";
+                p->ok = PipeCall(req, p->resp, nullptr, 2000);
+                p->timeout = !p->ok && GetLastError() == ERROR_TIMEOUT;
+            } catch (const std::exception&) { p->ok = false; }
+            if (!PostMessageW(g_main, WM_APP_LIST, 0, (LPARAM)p)) { delete p; g_listRunning = false; }
+        }).detach();
+        r.release();   // gehoert jetzt dem Thread bzw. ApplyList
+    } catch (const std::exception&) { g_listRunning = false; }   // kein Thread moeglich: beim naechsten Mal
+}
+
+void ApplyList(ListResult* r)
+{
+    g_listRunning = false;
+    g_listTimeouts = r->timeout ? g_listTimeouts + 1 : 0;
+    if (r->ok || !g_online || !r->timeout || g_listTimeouts >= 5) {   // sonst nur gerade beschaeftigt: letzten Stand behalten
+        g_online = r->ok;
+        g_last = r->ok ? std::move(r->resp) : Message();
+    }
+    delete r;
     DetectForeignDrives();
     UpdateList();
     UpdateStatus();
     UpdateButtons();
     if (g_trayAdded) TrayUpdate(false);
     CheckFull();
+    if (g_listAgain) { g_listAgain = false; Refresh(); }
 }
 
 // ----------------------------------------------------------------------- Menue
@@ -1126,16 +1171,17 @@ std::wstring CtlArgs(const VolumeConfig& c)
 
 // Der Dienst nimmt manche Einstellungen nur von Administratoren an (Defender-Ausnahme, Quellordner,
 // Image ausserhalb des Image-Ordners): anbieten, sie per UAC ueber rdbctl zu uebernehmen.
-bool ApplyElevated(const VolumeConfig& c, bool create, const std::wstring& reason, bool mount = true)
+// from = bisheriger Buchstabe, 0 = neu anlegen
+bool ApplyElevated(const VolumeConfig& c, wchar_t from, const std::wstring& reason)
 {
     if (MsgBox(g_main, Fmt(T(S_NEED_ADMIN_Q), reason.c_str()), MB_ICONQUESTION | MB_YESNO) != IDYES) return false;
     std::wstring args;
     std::wstring inst = InstanceSuffix();
     if (!inst.empty()) args += L"--instance=" + inst.substr(1) + L" ";
     args += std::wstring(L"--lang=") + LangCode(CurrentLanguage()) + L" ";
-    args += create ? L"create " : L"update ";
-    args += std::wstring(1, c.letter) + L" " + CtlArgs(c);
-    if (create && !mount) args += L" nomount";
+    args += from ? L"update " : L"create ";
+    args += std::wstring(1, from ? from : c.letter) + L" " + CtlArgs(c);
+    if (from && from != c.letter) args += std::wstring(L" letter=") + c.letter;
     int code = RunElevated(g_main, ExePath(L"rdbctl.exe"), args);
     if (code == 0) { Flash(T(S_DONE)); return true; }
     if (code != -1) ShowError(Fmt(T(S_ELEVATED_FAIL), code));
@@ -1167,7 +1213,7 @@ void CmdNew()
     req.args[L"mount"] = L"1";
     wchar_t l = c.letter;
     RunAsync(req, Fmt(T(S_WORKING_CREATE), l), [c](Job& j) {
-        if (!j.ok && j.resp.Get(L"needadmin") == L"1") { ApplyElevated(c, true, j.err); return; }
+        if (!j.ok && j.resp.Get(L"needadmin") == L"1") { ApplyElevated(c, 0, j.err); return; }
         JobResult(j, T(S_DONE));
     });
 }
@@ -1184,49 +1230,33 @@ void CmdEdit()
     if (mounted && !Get(*kv, L"livelabel").empty()) c.label = Get(*kv, L"livelabel");
     VolumeConfig old = c;
     if (!DlgVolume(g_main, c, false, mounted)) return;
-    if (c.letter != old.letter) {
-        // Buchstabe geaendert (nur ausgehaengt moeglich): erst neu anlegen, dann die alte Einstellung
-        // entfernen, damit bei einer Ablehnung nichts verloren geht
-        Message cr, resp;
-        cr.cmd = L"CREATE";
-        cr.args = c.ToKV();
-        cr.args[L"mount"] = L"0";
-        if (!PipeCall(cr, resp, &err)) {
-            bool done = false;
-            if (resp.Get(L"needadmin") == L"1") {
-                done = ApplyElevated(c, true, err, false);
-            } else {
-                ShowError(err);
-            }
-            if (!done) { Refresh(); return; }
-        }
-        Message del;
-        del.cmd = L"DELETE";
-        del.args[L"letter"] = std::wstring(1, old.letter);
-        if (!PipeCall(del, resp, &err)) ShowError(err);
-        Refresh();
-        return;
-    }
-    Message req, resp;
+    // Ein neuer Buchstabe (nur ausgehaengt moeglich) gehoert zur selben Aenderung: alles oder nichts
+    Message req;
     req.cmd = L"UPDATE";
     req.args = c.ToKV();
-    if (!PipeCall(req, resp, &err)) {
-        if (resp.Get(L"needadmin") == L"1") ApplyElevated(c, false, err);
-        else ShowError(err);
-    }
-    Refresh();
+    req.args[L"from"] = std::wstring(1, old.letter);
+    RunAsync(req, T(S_ST_BUSY), [c, from = old.letter](Job& j) {
+        if (!j.ok && j.resp.Get(L"needadmin") == L"1") ApplyElevated(c, from, j.err);
+        else JobResult(j, L"");
+    });
 }
 
-void DoDismount(wchar_t l, bool remove, bool force)
+// force = auch bei offenen Dateien, discard = auch wenn sich das Image nicht speichern laesst; beides nur nach Rueckfrage
+void DoDismount(wchar_t l, bool remove, bool force, bool discard)
 {
     Message req;
     req.cmd = remove ? L"DELETE" : L"DISMOUNT";
     req.args[L"letter"] = std::wstring(1, l);
     if (force) req.args[L"force"] = L"1";
-    RunAsync(req, Fmt(T(remove ? S_WORKING_REMOVE : S_WORKING_DISMOUNT), l), [l, remove, force](Job& j) {
-        if (!j.ok && !force && !j.resp.Get(L"open").empty() && ToU64(j.resp.Get(L"open")) > 0) {
-            if (MsgBox(g_main, Fmt(T(S_OPEN_FILES), j.err.c_str()), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES)
-                DoDismount(l, remove, true);
+    if (discard) req.args[L"discard"] = L"1";
+    RunAsync(req, Fmt(T(remove ? S_WORKING_REMOVE : S_WORKING_DISMOUNT), l), [=](Job& j) {
+        const UINT ask = MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2;
+        if (!j.ok && !force && ToU64(j.resp.Get(L"open")) > 0) {
+            if (MsgBox(g_main, Fmt(T(S_OPEN_FILES), j.err.c_str()), ask) == IDYES) DoDismount(l, remove, true, discard);
+            return;
+        }
+        if (!j.ok && !discard && j.resp.Get(L"savefailed") == L"1") {
+            if (MsgBox(g_main, Fmt(T(S_SAVE_FAILED_Q), j.err.c_str()), ask) == IDYES) DoDismount(l, remove, force, true);
             return;
         }
         JobResult(j, T(S_DONE));
@@ -1239,9 +1269,9 @@ void CmdRemove()
     const KV* kv = l ? FindVolume(l) : nullptr;
     if (!kv) return;
     if (MsgBox(g_main, Fmt(T(S_CONFIRM_REMOVE), l), MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
-    if (StateOf(kv) != L"dismounted" && TempOnDrive(l) &&
+    if (StateOf(FindVolume(l)) != L"dismounted" && TempOnDrive(l) &&
         MsgBox(g_main, Fmt(T(S_TEMP_ON_DRIVE), l), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
-    DoDismount(l, true, false);
+    DoDismount(l, true, false, false);
 }
 
 void CmdMount()
@@ -1259,7 +1289,7 @@ void CmdDismount()
     wchar_t l = SelectedLetter();
     if (!l) return;
     if (TempOnDrive(l) && MsgBox(g_main, Fmt(T(S_TEMP_ON_DRIVE), l), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
-    DoDismount(l, false, false);
+    DoDismount(l, false, false, false);
 }
 
 void CmdSaveAs();
@@ -1328,15 +1358,25 @@ void CmdReconnect()
     Refresh();
 }
 
-void CmdQuitPortable()
+// discard: Buchstaben der Laufwerke, deren Inhalt nach Rueckfrage verloren gehen darf
+void DoQuitPortable(const std::wstring& discard)
 {
-    if (MsgBox(g_main, T(S_QUIT_PORTABLE_Q), MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
     Message req;
     req.cmd = L"QUIT";
-    RunAsync(req, T(S_ST_BUSY), [](Job& j) {
-        if (!j.ok) ShowError(j.err);
-        for (int i = 0; i < 600 && ServiceReachable(); i++) Sleep(100);
+    if (!discard.empty()) req.args[L"discard"] = discard;
+    RunAsync(req, T(S_ST_BUSY), [discard](Job& j) {
+        const std::wstring letter = j.resp.Get(L"letter");
+        if (!j.ok && j.resp.Get(L"savefailed") == L"1" && !letter.empty()) {
+            if (MsgBox(g_main, Fmt(T(S_SAVE_FAILED_Q), j.err.c_str()), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES) DoQuitPortable(discard + letter);
+        } else {
+            JobResult(j, L"");
+        }
     });
+}
+
+void CmdQuitPortable()
+{
+    if (MsgBox(g_main, T(S_QUIT_PORTABLE_Q), MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES) DoQuitPortable(L"");
 }
 
 void CmdResetStats()
@@ -1352,7 +1392,6 @@ void CmdResetStats()
 // Gesamtzaehler und Hoechstwerte (frueher in der Statuszeile)
 void CmdStats()
 {
-    Refresh();
     if (!g_online) { ShowError(T(S_SVC_NONE)); return; }
     unsigned long long up = ToU64(g_last.Get(L"uptime"));
     std::wstring upText = Fmt(L"%llu h %02llu min", up / 3600, (up / 60) % 60);
@@ -1380,7 +1419,7 @@ void TrayMenu()
         std::wstring st = Get(kv, L"state");
         bool mounted = st != L"dismounted";
         std::wstring t = name + L":  " + Get(kv, L"label") + L"  –  " + (mounted ? T(S_DISMOUNT) : T(S_MOUNT));
-        AppendMenuW(m, MF_STRING | ((g_busy || st == L"saving") ? MF_GRAYED : 0), CMD_TRAY_TOGGLE + name[0], t.c_str());
+        AppendMenuW(m, MF_STRING | ((g_busy || st == L"saving") ? MF_GRAYED : 0), (mounted ? CMD_TRAY_DISMOUNT : CMD_TRAY_MOUNT) + name[0], t.c_str());
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, CMD_EXIT, T(S_M_EXIT));
@@ -1449,12 +1488,13 @@ void ExitApp()
 
 void OnCommand(int id)
 {
-    if (id >= CMD_TRAY_TOGGLE && id < CMD_TRAY_TOGGLE + 128) {
-        wchar_t l = (wchar_t)(id - CMD_TRAY_TOGGLE);
-        SelectLetter(l);
+    if (id >= CMD_TRAY_MOUNT && id < CMD_TRAY_DISMOUNT + 128) {
+        const bool mount = id < CMD_TRAY_DISMOUNT;
+        const wchar_t l = (wchar_t)(id - (mount ? CMD_TRAY_MOUNT : CMD_TRAY_DISMOUNT));
         const KV* kv = FindVolume(l);
-        if (!kv) return;
-        if (StateOf(kv) == L"dismounted") CmdMount(); else CmdDismount();
+        if (!kv || (StateOf(kv) == L"dismounted") != mount) return;   // hat sich geaendert, waehrend das Menue offen war
+        SelectLetter(l);
+        if (mount) CmdMount(); else CmdDismount();
         return;
     }
     switch (id) {
@@ -1467,7 +1507,7 @@ void OnCommand(int id)
     case CMD_SAVEAS: CmdSaveAs(); break;
     case CMD_EXPLORE: CmdExplore(); break;
     case CMD_TEMP: DlgTemp(g_main); Refresh(); break;
-    case CMD_CACHE: Refresh(); DlgCache(g_main); Refresh(); break;
+    case CMD_CACHE: DlgCache(g_main); Refresh(); break;
     case CMD_SETTINGS:
         if (DlgSettings(g_main)) {
             ApplyLanguage();
@@ -1654,10 +1694,13 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             switch (nh->code) {
             case HDN_BEGINTRACKW:
             case HDN_BEGINTRACKA:
+                if (ok) g_trackFrom = ListView_GetColumnWidth(g_list, hd->iItem);
                 return ok ? FALSE : TRUE;
             case HDN_ENDTRACKW:
             case HDN_ENDTRACKA:
-                if (ok && hd->pitem && (hd->pitem->mask & HDI_WIDTH)) {
+                // Nur angeklickt und nicht gezogen (auch der erste Klick eines Doppelklicks): nichts festlegen, sonst
+                // rueckt die Grenze in einem schmalen Fenster unter dem Mauszeiger weg
+                if (ok && hd->pitem && (hd->pitem->mask & HDI_WIDTH) && hd->pitem->cxy != g_trackFrom) {
                     g_userW[hd->iItem] = std::max(1, MulDiv(hd->pitem->cxy, 96, (int)g_dpi));
                     SaveColumnWidths();
                 }
@@ -1699,6 +1742,8 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_JOBDONE: {
         Job* j = (Job*)lp;
         g_busy--;
+        UpdateButtons();
+        UpdateStatus();
         Refresh();
         j->done(*j);
         delete j;
@@ -1730,6 +1775,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_REFRESH:
         Refresh();
         return 0;
+    case WM_APP_LIST:
+        ApplyList((ListResult*)lp);
+        return 0;
     case WM_CLOSE:
         if (g_set.trayClose && !g_exiting) {
             SavePlacement();
@@ -1755,6 +1803,14 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 } // namespace
 
+void QueryList()
+{
+    Message req, resp;
+    req.cmd = L"LIST";
+    g_online = PipeCall(req, resp, nullptr, 2000);
+    g_last = g_online ? std::move(resp) : Message();
+}
+
 void RequestRefresh() { if (g_main) PostMessageW(g_main, WM_APP_REFRESH, 0, 0); }
 
 const KV* FindVolume(wchar_t letter)
@@ -1775,6 +1831,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     g_inst = inst;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     bool trayStart = cmdLine && (wcsstr(cmdLine, L"/tray") || wcsstr(cmdLine, L"-tray"));
+    if (cmdLine && wcsstr(cmdLine, L"/redirects")) return ActiveRedirects();   // Frage der Deinstallation, ohne Fenster
 
     // Fensterklassen-Namen sind unabhaengig von Gross-/Kleinschreibung; der Mutex-Name nicht, er behaelt
     // die alte Schreibweise, damit auch neben einer laufenden Oberflaeche bis 1.2 keine zweite startet.

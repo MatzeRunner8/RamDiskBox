@@ -11,6 +11,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <sddl.h>
+#include <thread>
 
 using namespace rdb;
 
@@ -60,6 +61,19 @@ static void ReportStatus(DWORD state, DWORD exitCode = NO_ERROR, DWORD waitHint 
     if (g_ssh) SetServiceStatus(g_ssh, &g_ss);
 }
 
+// Meldet Windows alle zwei Sekunden, dass Start bzw. Beenden noch vorangeht
+struct PendingPing {
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread th;
+    explicit PendingPing(DWORD state)
+    {
+        try {
+            th = std::thread([this, state] { while (WaitForSingleObject(done, 2000) == WAIT_TIMEOUT) ReportStatus(state, NO_ERROR, 30000); });
+        } catch (const std::exception&) {}   // kein Thread moeglich: Das Speichern beim Beenden geht vor
+    }
+    ~PendingPing() { SetEvent(done); if (th.joinable()) th.join(); CloseHandle(done); }
+};
+
 static DWORD WINAPI CtrlHandler(DWORD ctrl, DWORD, LPVOID, LPVOID)
 {
     switch (ctrl) {
@@ -81,21 +95,22 @@ static void WINAPI ServiceMain(DWORD, LPWSTR*)
     ReportStatus(SERVICE_START_PENDING, NO_ERROR, 30000);
     g_svcStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::wstring err;
-    if (!LoadWinFsp(err) || !g_host.Start(true, err)) {
+    bool ok;
+    {
+        PendingPing ping(SERVICE_START_PENDING);   // große Images zu laden kann Minuten dauern
+        ok = LoadWinFsp(err) && g_host.Start(true, err);
+    }
+    if (!ok) {
         Log(L"Dienststart fehlgeschlagen: %s", L"Service start failed: %s", err.c_str());
         ReportStatus(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR);
         return;
     }
     ReportStatus(SERVICE_RUNNING);
     WaitForSingleObject(g_svcStop, INFINITE);
-    // Während des Speicherns regelmäßig Fortschritt melden.
-    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    std::thread pinger([done] {
-        while (WaitForSingleObject(done, 2000) == WAIT_TIMEOUT) ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 30000);
-    });
-    g_host.Stop();
-    SetEvent(done);
-    pinger.join();
+    {
+        PendingPing ping(SERVICE_STOP_PENDING);    // ebenso das Speichern
+        g_host.Stop();
+    }
     ReportStatus(SERVICE_STOPPED);
 }
 
@@ -161,15 +176,82 @@ static int RunPortable()
 
 // ----------------------------------------------------------------------- Einrichtung
 
-static bool WaitServiceState(SC_HANDLE svc, DWORD want, DWORD timeoutMs)
+enum class SvcWait { Reached, Stopped, Timeout, QueryError };
+
+// Wartet, bis der Dienst den Zustand want erreicht. Solange er Fortschritt meldet (Zustand oder Prüfpunkt ändern
+// sich), wird bis totalMs gewartet, sonst höchstens quietMs. Stopped = beendet, obwohl er laufen sollte
+// (Grund in ss.dwWin32ExitCode); QueryError = Status nicht lesbar (Grund in err).
+static SvcWait WaitServiceState(SC_HANDLE svc, DWORD want, DWORD quietMs, DWORD totalMs, SERVICE_STATUS& ss, DWORD& err)
 {
-    SERVICE_STATUS ss;
-    unsigned long long end = GetTickCount64() + timeoutMs;
-    while (QueryServiceStatus(svc, &ss)) {
-        if (ss.dwCurrentState == want) return true;
-        if (GetTickCount64() > end) return false;
+    const unsigned long long end = GetTickCount64() + totalMs;
+    unsigned long long quietEnd = GetTickCount64() + quietMs;
+    DWORD state = 0, check = 0;
+    for (;;) {
+        if (!QueryServiceStatus(svc, &ss)) { err = GetLastError(); return SvcWait::QueryError; }
+        if (ss.dwCurrentState == want) return SvcWait::Reached;
+        if (want == SERVICE_RUNNING && ss.dwCurrentState == SERVICE_STOPPED) return SvcWait::Stopped;
+        const unsigned long long now = GetTickCount64();
+        if (ss.dwCurrentState != state || ss.dwCheckPoint != check) {
+            state = ss.dwCurrentState;
+            check = ss.dwCheckPoint;
+            quietEnd = now + quietMs;
+        }
+        if (now >= end || now >= quietEnd) return SvcWait::Timeout;
         Sleep(250);
     }
+}
+
+static constexpr DWORD kSvcQuietMs = 60000;             // so lange ohne jeden Fortschritt
+static constexpr DWORD kSvcTotalMs = 60 * 60 * 1000;    // große Images laden bzw. speichern
+
+// Startet den Dienst und wartet, bis Windows ihn als laufend meldet. false = Meldung ist ausgegeben
+static bool StartAndConfirm(SC_HANDLE svc)
+{
+    SERVICE_STATUS ss{};
+    DWORD e = 0;
+    auto queryFailed = [&](DWORD code) {
+        Out(L"Dienst eingerichtet, sein Zustand ließ sich aber nicht abfragen: %s\n",
+            L"Service installed, but its state could not be queried: %s\n", Win32Message(code).c_str());
+        return false;
+    };
+    if (!QueryServiceStatus(svc, &ss)) return queryFailed(GetLastError());
+    if (ss.dwCurrentState == SERVICE_STOP_PENDING && WaitServiceState(svc, SERVICE_STOPPED, kSvcQuietMs, kSvcTotalMs, ss, e) == SvcWait::QueryError)
+        return queryFailed(e);
+    if (ss.dwCurrentState != SERVICE_RUNNING && ss.dwCurrentState != SERVICE_START_PENDING &&
+        !StartServiceW(svc, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) {
+        Out(L"Dienst eingerichtet, Start fehlgeschlagen: %s\n", L"Service installed, but it could not be started: %s\n",
+            Win32Message(GetLastError()).c_str());
+        return false;
+    }
+    switch (WaitServiceState(svc, SERVICE_RUNNING, kSvcQuietMs, kSvcTotalMs, ss, e)) {
+    case SvcWait::Reached:
+        return true;
+    case SvcWait::Stopped:
+        Out(L"Dienst eingerichtet, er hat sich beim Start aber wieder beendet: %s\nDer Grund steht im Protokoll: %s\n",
+            L"Service installed, but it stopped again while starting: %s\nThe log shows the reason: %s\n",
+            Win32Message(ss.dwWin32ExitCode).c_str(), ServicePath(kLogFile).c_str());
+        return false;
+    case SvcWait::Timeout:
+        Out(L"Dienst eingerichtet, der Start wurde aber nicht rechtzeitig bestätigt (Zustand %lu). Protokoll: %s\n",
+            L"Service installed, but its start was not confirmed in time (state %lu). Log: %s\n",
+            ss.dwCurrentState, ServicePath(kLogFile).c_str());
+        return false;
+    default:
+        return queryFailed(e);
+    }
+}
+
+// Portable Instanz geordnet beenden: Sie hängt ihre Laufwerke aus und speichert die Images. false = sie läuft
+// weiter, z. B. weil sich ein Image nicht speichern ließ (Meldung ist ausgegeben).
+static bool StopPortable()
+{
+    Message req, resp;
+    std::wstring err;
+    req.cmd = L"PING";
+    if (PipeCall(req, resp, nullptr, 15000) ? resp.Get(L"mode") != L"portable" : GetLastError() == ERROR_FILE_NOT_FOUND) return true;
+    Out(L"Beende die portable Instanz ...\n", L"Stopping the portable instance ...\n");
+    if (QuitHost(nullptr, err)) return true;
+    Out(L"Die portable Instanz ließ sich nicht beenden: %s\n", L"The portable instance could not be stopped: %s\n", err.c_str());
     return false;
 }
 
@@ -177,25 +259,22 @@ static int Install()
 {
     std::wstring err;
     if (!LoadWinFsp(err)) { Out(L"%s\n", L"%s\n", err.c_str()); return 2; }
-    // Läuft eine portable Instanz, diese zuerst geordnet beenden (sie speichert ihre Images).
-    Message ping, resp;
-    ping.cmd = L"PING";
-    if (PipeCall(ping, resp, nullptr, 1500) && resp.Get(L"mode") == L"portable") {
-        Out(L"Beende die portable Instanz ...\n", L"Stopping the portable instance ...\n");
-        Message q;
-        q.cmd = L"QUIT";
-        PipeCall(q, resp, nullptr, 5000);
-        for (int i = 0; i < 600 && ServiceReachable(); i++) Sleep(500);
-    }
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
     if (!scm) { Out(L"Dienstverwaltung: %s\n", L"Service manager: %s\n", Win32Message(GetLastError()).c_str()); return 3; }
+    if (!StopPortable()) { CloseServiceHandle(scm); return 6; }   // erst hier: Ohne die Rechte laeuft sie einfach weiter
     std::wstring bin = L"\"" + ExePath(kSvcExe) + L"\" service";
     SC_HANDLE svc = CreateServiceW(scm, kServiceName, kServiceDisplay, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
         SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!svc && GetLastError() == ERROR_SERVICE_EXISTS) {
         svc = OpenServiceW(scm, kServiceName, SERVICE_ALL_ACCESS);
-        if (svc) ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-            bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, kServiceDisplay);
+        if (svc && !ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                bin.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, kServiceDisplay)) {
+            Out(L"Der vorhandene Dienst ließ sich nicht auf dieses Programm umstellen: %s\n",
+                L"The existing service could not be switched to this program: %s\n", Win32Message(GetLastError()).c_str());
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return 4;
+        }
     }
     if (!svc) {
         Out(L"Dienst konnte nicht angelegt werden: %s\n", L"Could not create the service: %s\n", Win32Message(GetLastError()).c_str());
@@ -221,24 +300,14 @@ static int Install()
     SC_ACTION acts[2] = { { SC_ACTION_RESTART, 5000 }, { SC_ACTION_RESTART, 30000 } };
     SERVICE_FAILURE_ACTIONSW fa{ 86400, nullptr, nullptr, 2, acts };
     ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
-    SERVICE_STATUS ss;
-    if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_RUNNING) {
-        if (!StartServiceW(svc, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) {
-            Out(L"Dienst eingerichtet, Start fehlgeschlagen: %s\n", L"Service installed, but it could not be started: %s\n",
-                Win32Message(GetLastError()).c_str());
-            CloseServiceHandle(svc);
-            CloseServiceHandle(scm);
-            return 5;
-        }
-        WaitServiceState(svc, SERVICE_RUNNING, 60000);
-    }
-    Out(L"Dienst \"%s\" ist eingerichtet und läuft.\n", L"Service \"%s\" is installed and running.\n", kServiceName);
+    const bool running = StartAndConfirm(svc);
+    if (running) Out(L"Dienst \"%s\" ist eingerichtet und läuft.\n", L"Service \"%s\" is installed and running.\n", kServiceName);
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
-    return 0;
+    return running ? 0 : 5;
 }
 
-static int Uninstall()
+static int Uninstall(bool discard)
 {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) { Out(L"Dienstverwaltung: %s\n", L"Service manager: %s\n", Win32Message(GetLastError()).c_str()); return 3; }
@@ -250,11 +319,23 @@ static int Uninstall()
         Out(L"Dienst: %s\n", L"Service: %s\n", Win32Message(e).c_str());
         return 4;
     }
-    SERVICE_STATUS ss;
-    if (ControlService(svc, SERVICE_CONTROL_STOP, &ss) || GetLastError() == ERROR_SERVICE_NOT_ACTIVE) {
-        Out(L"Dienst wird beendet (Images werden gespeichert) ...\n", L"Stopping the service (saving images) ...\n");
-        WaitServiceState(svc, SERVICE_STOPPED, 600000);
+    std::wstring err;
+    if (!discard && !UnmountBeforeStop(nullptr, err)) {   // erst hier: Ohne die Rechte zum Entfernen bleibt alles eingehaengt
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        Log(L"Dienst nicht entfernt: %s", L"Service not removed: %s", err.c_str());
+        Out(L"Der Dienst wurde nicht entfernt, sonst ginge ein Inhalt verloren. %s\nOhne Speichern entfernen: RamDiskBoxSvc uninstall discard\n",
+            L"The service was not removed because contents would be lost. %s\nRemove without saving: RamDiskBoxSvc uninstall discard\n", err.c_str());
+        return 7;
     }
+    SERVICE_STATUS ss{};
+    DWORD qe = 0;
+    if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss) && GetLastError() == ERROR_SERVICE_CANNOT_ACCEPT_CTRL &&
+        WaitServiceState(svc, SERVICE_RUNNING, kSvcQuietMs, kSvcTotalMs, ss, qe) == SvcWait::Reached)
+        ControlService(svc, SERVICE_CONTROL_STOP, &ss);   // war noch beim Starten
+    if (QueryServiceStatus(svc, &ss) && ss.dwCurrentState != SERVICE_STOPPED)
+        Out(L"Dienst wird beendet (Images werden gespeichert) ...\n", L"Stopping the service (saving images) ...\n");
+    const bool stopped = WaitServiceState(svc, SERVICE_STOPPED, kSvcQuietMs, kSvcTotalMs, ss, qe) == SvcWait::Reached;
     BOOL ok = DeleteService(svc);
     DWORD e = GetLastError();
     CloseServiceHandle(svc);
@@ -262,6 +343,11 @@ static int Uninstall()
     if (!ok && e != ERROR_SERVICE_MARKED_FOR_DELETE) {
         Out(L"Entfernen fehlgeschlagen: %s\n", L"Removal failed: %s\n", Win32Message(e).c_str());
         return 5;
+    }
+    if (!stopped) {
+        Out(L"Der Dienst ist zum Entfernen vorgemerkt, sein Ende wurde aber nicht bestätigt. Vielleicht speichert er noch ein Image.\n",
+            L"The service is marked for removal, but its end was not confirmed. It may still be saving an image.\n");
+        return 6;
     }
     Out(L"Dienst \"%s\" wurde entfernt.\n", L"Service \"%s\" has been removed.\n", kServiceName);
     return 0;
@@ -276,7 +362,7 @@ int wmain(int argc, wchar_t** argv)
     }
     if (cmd == L"run") return RunPortable();
     if (cmd == L"install") return Install();
-    if (cmd == L"uninstall") return Uninstall();
+    if (cmd == L"uninstall") return Uninstall(argc > 2 && Lower(argv[2]) == L"discard");
     Out(L"RamDiskBoxSvc %s (Build %s)\n\n"
         L"  RamDiskBoxSvc install    Dienst einrichten und starten (Administrator)\n"
         L"  RamDiskBoxSvc uninstall  Dienst beenden und entfernen (Administrator)\n"

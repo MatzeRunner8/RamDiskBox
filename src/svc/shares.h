@@ -11,6 +11,7 @@ struct ShareDef {
     std::wstring path;     // z. B. R:\ oder R:\Projekte
     std::wstring remark;
     std::wstring sddl;     // Freigabeberechtigungen (leer = Standard von Windows)
+    bool sddlOk = true;    // false: Berechtigungen vorhanden, aber nicht lesbar (EnumDiskShares)
     DWORD type = 0;        // STYPE_DISKTREE (ohne STYPE_SPECIAL/STYPE_TEMPORARY)
     DWORD maxUses = (DWORD)-1;
     DWORD flags = 0;       // SHARE_INFO_1005: Offline-Verfuegbarkeit, zugriffsbasierte Aufzaehlung, Verschluesselung ...

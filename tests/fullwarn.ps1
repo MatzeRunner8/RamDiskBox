@@ -1,19 +1,16 @@
 # Warnung bei fast vollem Laufwerk und Netzwerkfreigabe in der Statuszeile (seit 1.7.3).
-# Testinstanz (RDB_INSTANCE=dev, startet und beendet sich selbst; nutzt nur Y:). Liest die Statuszeile der
+# Eigene Testinstanz (startet und beendet sich selbst; nutzt nur Y:). Liest die Statuszeile der
 # Oberflaeche (WM_GETTEXT = Teil 0). Die Warnung erscheint dabei auch als Hinweis im Infobereich.
-# Prueft: Freigabe aus [Shares.Y] in LIST und Statuszeile, "fast voll" ab 90 %, "voll" ab 98 %, keine
-# Wiederholung bei gleichbleibender Belegung, erneute Warnung nach Leeren und Wiederauffuellen.
+# Prueft: "fast voll" ab 90 %, "voll" ab 98 %, keine Wiederholung bei gleichbleibender Belegung, erneute Warnung nach
+# Leeren und Wiederauffuellen. Freigaben stellt nur der Dienst wieder her: portabel wird keine angekuendigt; gegen einen
+# nachgestellten Dienst (dieselbe Antwort auf LIST, um Freigaben ergaenzt) nennt die Statuszeile ausstehende und vorhandene.
 param([string]$Shot = '')   # optional: Bildschirmfoto der Einstellungen (PNG)
-$ErrorActionPreference = 'Stop'
-$root = Join-Path $PSScriptRoot '..' | Resolve-Path | Select-Object -ExpandProperty Path
-$bin = "$root\build\bin"; $ctl = "$bin\rdbctl.exe"
-$env:RDB_INSTANCE = 'dev'; $env:RDB_LANG = 'de'
-if (Test-Path Y:\) { throw "Y: belegt" }
+. "$PSScriptRoot\testenv.ps1"
+New-TestEnv 'fullwarn' @('Y')
 Add-Type -AssemblyName System.Drawing
-Add-Type @"
-using System; using System.Text; using System.Runtime.InteropServices;
+Add-Type -ReferencedAssemblies System.Core @"
+using System; using System.IO; using System.IO.Pipes; using System.Text; using System.Threading; using System.Runtime.InteropServices;
 public class FW {
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, StringBuilder l);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
@@ -23,30 +20,32 @@ public class FW {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   public static string Text(IntPtr h) { var sb = new StringBuilder(1024); SendMessageW(h, 0x000D, (IntPtr)1024, sb); return sb.ToString(); }
 }
+public class FakeSvc {
+  public static volatile string Reply = "";
+  static string Receive(PipeStream p) { var m = new MemoryStream(); var b = new byte[65536]; do { int n = p.Read(b, 0, b.Length); if (n == 0) break; m.Write(b, 0, n); } while (!p.IsMessageComplete); return Encoding.Unicode.GetString(m.ToArray()); }
+  static void Send(PipeStream p, string t) { var b = Encoding.Unicode.GetBytes(t); p.Write(b, 0, b.Length); }
+  public static string Ask(string pipe, string msg) { using (var p = new NamedPipeClientStream(".", pipe, PipeDirection.InOut)) { p.Connect(5000); p.ReadMode = PipeTransmissionMode.Message; Send(p, msg); return Receive(p); } }
+  public static void Start(string pipe) {
+    for (int i = 0; i < 2; i++) { var t = new Thread(delegate() { while (true) try { using (var p = new NamedPipeServerStream(pipe, PipeDirection.InOut, 4, PipeTransmissionMode.Message)) {
+      p.WaitForConnection(); Send(p, Receive(p).StartsWith("LIST") ? Reply : "ERR\nmessage=nachgestellt\n"); p.WaitForPipeDrain(); } } catch (IOException) {} }); t.IsBackground = true; t.Start(); }
+  }
+}
 "@
 [FW]::SetProcessDPIAware() | Out-Null
-$fails = 0
-function Check([string]$name, [bool]$ok) { if ($ok) { "OK     $name" } else { "FEHLER $name"; $script:fails++ } }
-
 # Freigabe "vortaeuschen": im Dienstmodus pflegt der Dienst [Shares.<L>] selbst; portabel bleibt der Abschnitt stehen
-$ini = "$bin\RamDiskBox.ini"
-foreach ($f in 'RamDiskBox.ini', 'RamDiskBoxGui.ini', 'RamDiskBox.log') { $p = Join-Path $bin $f; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+$ini = "$Bin\RamDiskBox.ini"
 "[Shares.Y]`r`nRDBTEST=1|0|4294967295|0|Y:\||`r`n" | Set-Content -Encoding Unicode $ini
-"[GUI]`r`nLanguage=de`r`nTheme=dark`r`nTrayClose=1`r`nStartMinimized=0`r`n" | Set-Content -Encoding Unicode "$bin\RamDiskBoxGui.ini"
-
-$h = Start-Process "$bin\RamDiskBoxSvc.exe" -ArgumentList run -WindowStyle Hidden -PassThru; Start-Sleep -Seconds 2
-$g = $null
+Set-TestGuiIni 'Theme=dark;TrayClose=1;StartMinimized=0'
 try {
-    & $ctl create Y 64M label=RDBFullTest noauto nosave | Out-Null
-    $lbl = try { ([IO.DriveInfo]'Y').VolumeLabel } catch { '' }
-    if ($lbl -ne 'RDBFullTest') { throw "Y: nicht als Testlaufwerk eingehaengt ($lbl)" }
-    $g = Start-Process "$bin\RamDiskBox.exe" -PassThru
-    Start-Sleep -Seconds 4
-    $main = [FW]::FindWindowW("RamDiskBoxMainWnd.dev", [NullString]::Value)
+    Start-TestHost
+    & $Ctl create Y 64M label=RDBFullTest noauto nosave | Out-Null
+    Assert-Drive Y RDBFullTest
+    $main = Start-TestGui
     $sb = [FW]::FindWindowExW($main, [IntPtr]::Zero, 'msctls_statusbar32', [NullString]::Value)
     Check "Hauptfenster und Statuszeile gefunden" ($main -ne [IntPtr]::Zero -and $sb -ne [IntPtr]::Zero)
     $t = [FW]::Text($sb); "INFO   Statuszeile: $t"
-    Check "Statuszeile nennt die Freigabe" ($t -match [regex]::Escape("freigegeben als \\$env:COMPUTERNAME\RDBTEST"))
+    # RDBTEST steht nur in der INI, Windows kennt sie nicht, und eine portable Instanz stellt sie auch nicht wieder her
+    Check "portabel: keine Freigabe in der Statuszeile" ($t -match '^Y: ' -and $t -notmatch 'RDBTEST|Freigabe|freigegeben')
 
     function Fill([long]$bytes) {
         $p = 'Y:\fill.bin'
@@ -85,7 +84,7 @@ try {
     if ($Shot) {
         [FW]::PostMessageW($main, 0x0111, [IntPtr]40010, [IntPtr]::Zero) | Out-Null
         Start-Sleep -Seconds 2
-        $d = [FW]::FindWindowW('#32770', 'Einstellungen')
+        $d = [RdbWin]::Find($GuiProc.Id, '#32770', 'Einstellungen')
         Check "Einstellungen geoeffnet" ($d -ne [IntPtr]::Zero)
         $r = New-Object FW+RECT; [FW]::GetWindowRect($d, [ref]$r) | Out-Null
         [FW]::SetWindowPos($d, [IntPtr](-1), 0, 0, 0, 0, 0x0003) | Out-Null; Start-Sleep -Milliseconds 1200
@@ -95,13 +94,16 @@ try {
         [FW]::PostMessageW($d, 0x0111, [IntPtr]2, [IntPtr]::Zero) | Out-Null
         Start-Sleep -Seconds 1
     }
-} finally {
-    if ($g -and -not $g.HasExited) { Stop-Process -Id $g.Id -Force }
-    & $ctl delete Y force discard | Out-Null; & $ctl quit 2>$null | Out-Null; Start-Sleep -Seconds 1
-    if (-not $h.HasExited) { Stop-Process -Id $h.Id -Force }
-    $left = Get-Content -LiteralPath $ini -ErrorAction SilentlyContinue | Select-String 'Shares\.Y'
-    foreach ($f in 'RamDiskBox.ini', 'RamDiskBoxGui.ini', 'RamDiskBox.log') { $p = Join-Path $bin $f; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
-}
-Check "Entfernen des Laufwerks vergisst [Shares.Y]" (-not $left)
-"Fehler gesamt: $fails"
-exit $fails
+    $pipe = "RamDiskBox.Control.$env:RDB_INSTANCE"; $list = [FakeSvc]::Ask($pipe, "LIST`nlang=de`n")
+    & $Ctl delete Y force discard | Out-Null
+    $left = Get-Content -LiteralPath $ini | Select-String 'Shares\.Y'
+    Check "Entfernen des Laufwerks vergisst [Shares.Y]" (-not $left)
+    & $Ctl quit | Out-Null; if (-not $HostProc.WaitForExit(15000)) { throw 'Testinstanz beendet sich nicht' }
+    $share = "\\$env:COMPUTERNAME\RDBTEST"; $svc = $list -replace 'mode=portable', 'mode=service'
+    [FakeSvc]::Reply = $svc -replace '\[Y\]\n', "[Y]`nshareswaiting=RDBTEST`n"; [FakeSvc]::Start($pipe)
+    $t = WaitStatus 'RDBTEST'; Check "Dienst: ausstehende Freigabe ($t)" ($svc -ne $list -and $t -match [regex]::Escape("Freigabe steht noch aus: $share"))
+    [FakeSvc]::Reply = $svc -replace '\[Y\]\n', "[Y]`nshares=RDBTEST`n"
+    $t = WaitStatus 'freigegeben'; Check "Dienst: vorhandene Freigabe ($t)" ($t -match [regex]::Escape("freigegeben als $share") -and $t -notmatch 'steht noch aus')
+    Test-Hook
+} catch { Write-TestAbort $_ } finally { Remove-TestEnv }
+exit (Get-TestExit)

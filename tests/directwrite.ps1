@@ -1,18 +1,9 @@
-# Testinstanz (RDB_INSTANCE=dev, startet und beendet sich selbst; nutzt nur Y:):
+# Eigene Testinstanz (startet und beendet sich selbst; nutzt nur Y:):
 # 1) Korrektheit bei Cache-Umgehung (FILE_SEQUENTIAL_ONLY + Schreiben, seit 1.6.1)
 # 2) Auffrischen der Metadaten nach dem Schliessen (seit 1.6.2) blockiert keine Programme, die die
 #    Datei sofort wieder oeffnen (FileShare.Read, exklusiv, Ersetzen)
-$ErrorActionPreference = 'Stop'
-$root = Split-Path $PSScriptRoot -Parent
-$bin = "$root\build\bin"
-$env:RDB_INSTANCE = 'dev'; $env:RDB_LANG = 'de'
-Remove-Item Env:RDB_DIRECTWRITE -ErrorAction SilentlyContinue
-if (Test-Path Y:\) { throw "Y: belegt" }
-$h = Start-Process "$bin\RamDiskBoxSvc.exe" -ArgumentList run -WindowStyle Hidden -PassThru
-Start-Sleep -Seconds 2
-& "$bin\rdbctl.exe" create Y 2G label=RDBDirectTest noauto cache | Out-Null
-Start-Sleep -Seconds 1
-if (((cmd /c vol Y:) -join ' ') -notmatch 'RDBDirectTest') { throw "Y: ist nicht das Testlaufwerk" }
+. "$PSScriptRoot\testenv.ps1"
+New-TestEnv 'directwrite' @('Y')
 Add-Type -TypeDefinition @'
 using System; using System.IO; using System.IO.MemoryMappedFiles; using System.Linq; using System.Collections.Generic;
 public static class DW {
@@ -74,12 +65,12 @@ public static class DW {
     }
 }
 '@ -ReferencedAssemblies System.Core
-$fails = 0
-try { $out = [DW]::Run('Y:\'); $out; $fails = ([regex]::Matches($out, '^FEHLER', 'Multiline')).Count }
-catch { "FEHLER Ausnahme: $($_.Exception.InnerException.Message)"; $fails = 1 }
-& "$bin\rdbctl.exe" delete Y force discard | Out-Null
-Start-Sleep -Seconds 1
-& "$bin\rdbctl.exe" quit 2>$null | Out-Null
-Start-Sleep -Seconds 1
-if (-not $h.HasExited) { Stop-Process -Id $h.Id -Force }
-"Fehler gesamt: $fails"
+try {
+    Start-TestHost
+    & $Ctl create Y 2G label=RDBDirectTest noauto cache | Out-Null
+    Assert-Drive Y RDBDirectTest
+    $out = [DW]::Run('Y:\'); $out
+    $script:fails += ([regex]::Matches($out, '^FEHLER', 'Multiline')).Count
+    Test-Hook
+} catch { Write-TestAbort $_ } finally { Remove-TestEnv }
+exit (Get-TestExit)

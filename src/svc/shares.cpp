@@ -122,13 +122,13 @@ DWORD EnumDiskShares(std::vector<ShareDef>& out)
             d.remark = si.shi502_remark ? si.shi502_remark : L"";
             d.type = si.shi502_type;
             d.maxUses = si.shi502_max_uses;
-            if (si.shi502_security_descriptor && IsValidSecurityDescriptor(si.shi502_security_descriptor)) {
+            if (si.shi502_security_descriptor) {
                 LPWSTR s = nullptr;
-                if (ConvertSecurityDescriptorToStringSecurityDescriptorW(si.shi502_security_descriptor, SDDL_REVISION_1,
-                        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &s, nullptr)) {
-                    d.sddl = s;
-                    LocalFree(s);
-                }
+                d.sddlOk = IsValidSecurityDescriptor(si.shi502_security_descriptor) &&
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW(si.shi502_security_descriptor, SDDL_REVISION_1,
+                        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &s, nullptr);
+                if (d.sddlOk) d.sddl = s;
+                if (s) LocalFree(s);
             }
             out.push_back(std::move(d));
         }

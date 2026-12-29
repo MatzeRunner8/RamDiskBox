@@ -6,6 +6,7 @@
 #include <dwmapi.h>
 #include <vector>
 #include <algorithm>
+#include <cstdlib>
 
 namespace gui {
 
@@ -25,6 +26,8 @@ FnVoid pRefreshImmersiveColorPolicyState = nullptr;
 
 ThemeMode g_mode = ThemeMode::System;
 bool g_dark = false;
+bool g_contrast = false;                    // Kontrastdesign von Windows aktiv (dann nie dunkel)
+COLORREF g_sysWindow = 0, g_sysText = 0;    // Systemfarben, mit denen die Listen eingefaerbt sind
 constexpr wchar_t kDimProp[] = L"RamDiskBox.Dim";   // Beschriftung grau zeichnen (siehe ThemeEnableLabel)
 Palette g_pal{};
 HBRUSH g_brBg, g_brList, g_brEdit, g_brBorder, g_brStatus, g_brMenuHot, g_brMenuPressed, g_brFooter;
@@ -67,7 +70,8 @@ bool HighContrast()
 
 bool Resolve()
 {
-    if (HighContrast()) return false;
+    g_contrast = HighContrast();
+    if (g_contrast) return false;
     if (g_mode == ThemeMode::Dark) return true;
     if (g_mode == ThemeMode::Light) return false;
     return WindowsPrefersDark();
@@ -81,6 +85,29 @@ void ApplyAppMode()
     }
     if (g_menuTheme) { CloseThemeData(g_menuTheme); g_menuTheme = nullptr; }
 }
+
+// Zeichnen ueber einen Zwischenspeicher (flackerfrei). Fehlt dafuer der Speicher, ist ok false.
+struct PaintBuffer {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    bool ok = false;
+    PaintBuffer(HDC like, int w, int h)
+    {
+        dc = CreateCompatibleDC(like);
+        bmp = dc ? CreateCompatibleBitmap(like, std::max(1, w), std::max(1, h)) : nullptr;
+        old = bmp ? SelectObject(dc, bmp) : nullptr;
+        ok = old != nullptr;
+    }
+    ~PaintBuffer()
+    {
+        if (old) SelectObject(dc, old);
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+    }
+    PaintBuffer(const PaintBuffer&) = delete;
+    PaintBuffer& operator=(const PaintBuffer&) = delete;
+};
 
 int Scale(HWND h, int px) { return MulDiv(px, (int)GetDpiForWindow(h), 96); }
 
@@ -209,9 +236,8 @@ LRESULT CALLBACK StatusProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DW
         HDC wdc = BeginPaint(h, &ps);
         RECT rc;
         GetClientRect(h, &rc);
-        HDC dc = CreateCompatibleDC(wdc);
-        HBITMAP bmp = CreateCompatibleBitmap(wdc, std::max(1L, rc.right), std::max(1L, rc.bottom));
-        HGDIOBJ ob = SelectObject(dc, bmp);
+        PaintBuffer buf(wdc, rc.right, rc.bottom);
+        HDC dc = buf.ok ? buf.dc : wdc;   // ohne Zwischenspeicher direkt ins Fenster
         FillRect(dc, &rc, g_brStatus);
         Line(dc, 0, 0, rc.right, 1, g_brBorder);
         HGDIOBJ of = SelectObject(dc, (HFONT)SendMessageW(h, WM_GETFONT, 0, 0));
@@ -241,10 +267,7 @@ LRESULT CALLBACK StatusProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DW
             DeleteObject(br);
         }
         SelectObject(dc, of);
-        BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-        SelectObject(dc, ob);
-        DeleteObject(bmp);
-        DeleteDC(dc);
+        if (buf.ok) BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
         EndPaint(h, &ps);
         return 0;
     }
@@ -252,18 +275,29 @@ LRESULT CALLBACK StatusProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DW
 }
 
 // Farbe der Spaltenlinien in Liste und Kopfzeile
-COLORREF ColumnLineColor() { return g_dark ? RGB(58, 58, 58) : RGB(229, 229, 229); }
+COLORREF ColumnLineColor()
+{
+    if (g_contrast) return GetSysColor(COLOR_WINDOWTEXT);
+    return g_dark ? RGB(58, 58, 58) : RGB(229, 229, 229);
+}
 
-void PaintListBuffered(HWND h);
+bool g_plainPaint = false;   // die Liste zeichnet gerade ohne Zwischenspeicher
+
+bool PaintListBuffered(HWND h);
 
 // Liste: Spaltenkopf (dunkel: Schrift hell, Trenner so dezent wie die Spaltenlinien darunter; immer: kein Trenner
 // direkt am rechten Rand), dunkel ausserdem schmaler dunkler Rahmen statt des hellen Randes
 LRESULT CALLBACK ListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
-    if (msg == WM_ERASEBKGND) return 1;   // Hintergrund zeichnet PaintListBuffered mit
+    if (msg == WM_ERASEBKGND && !g_plainPaint) return 1;   // Hintergrund zeichnet PaintListBuffered mit
     if (msg == WM_PAINT && !wp) {
-        PaintListBuffered(h);
-        return 0;
+        if (PaintListBuffered(h)) return 0;
+        // Kein Speicher fuer das Zwischenbild: normal zeichnen lassen, mit den Spaltenlinien von Windows
+        InvalidateRect(h, nullptr, TRUE);
+        g_plainPaint = true;
+        LRESULT r = DefSubclassProc(h, msg, wp, lp);
+        g_plainPaint = false;
+        return r;
     }
     if (msg == WM_NOTIFY) {
         NMHDR* nh = (NMHDR*)lp;
@@ -312,21 +346,23 @@ LRESULT CALLBACK ListProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWOR
 
 // Liste immer ganz in einen Zwischenspeicher zeichnen (WM_PRINTCLIENT) und dort die Spaltenlinien korrigieren:
 // ThemeFixColumnLines kopiert Pixel aus Nachbarbereichen, die bei einem Teil-Neuzeichnen sonst fehlen wuerden.
-void PaintListBuffered(HWND h)
+// false = kein Speicher dafuer, es wurde nichts gezeichnet
+bool PaintListBuffered(HWND h)
 {
-    PAINTSTRUCT ps;
-    HDC wdc = BeginPaint(h, &ps);
     RECT cr;
     GetClientRect(h, &cr);
+    HDC like = GetDC(h);
+    PaintBuffer buf(like, cr.right, cr.bottom);
+    ReleaseDC(h, like);
+    if (!buf.ok) return false;
+    PAINTSTRUCT ps;
+    HDC wdc = BeginPaint(h, &ps);
     if (cr.right > 0 && cr.bottom > 0 && !IsRectEmpty(&ps.rcPaint)) {
-        HDC mdc = CreateCompatibleDC(wdc);
-        HBITMAP bmp = CreateCompatibleBitmap(wdc, cr.right, cr.bottom);
-        HGDIOBJ ob = SelectObject(mdc, bmp);
         HBRUSH bg = CreateSolidBrush(ListView_GetBkColor(h));
-        FillRect(mdc, &cr, bg);
+        FillRect(buf.dc, &cr, bg);
         DeleteObject(bg);
-        SendMessageW(h, WM_PRINTCLIENT, (WPARAM)mdc, PRF_CLIENT | PRF_ERASEBKGND);
-        ThemeFixColumnLines(h, mdc);
+        SendMessageW(h, WM_PRINTCLIENT, (WPARAM)buf.dc, PRF_CLIENT | PRF_ERASEBKGND);
+        ThemeFixColumnLines(h, buf.dc);
         if (HWND hdr = ListView_GetHeader(h); hdr && IsWindowVisible(hdr)) {   // Kopfzeile zeichnet sich selbst
             RECT r;
             GetWindowRect(hdr, &r);
@@ -334,12 +370,10 @@ void PaintListBuffered(HWND h)
             ExcludeClipRect(wdc, r.left, r.top, r.right, r.bottom);
         }
         BitBlt(wdc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
-               mdc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
-        SelectObject(mdc, ob);
-        DeleteObject(bmp);
-        DeleteDC(mdc);
+               buf.dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
     }
     EndPaint(h, &ps);
+    return true;
 }
 
 void DrawMenuBottomLine(HWND hwnd)
@@ -404,6 +438,13 @@ void ApplyControl(HWND h)
 BOOL CALLBACK ApplyChild(HWND h, LPARAM)
 {
     ApplyControl(h);
+    return TRUE;
+}
+
+// Heller Dialog: Windows zeichnet alles selbst, nur Listen bekommen dieselben Spaltenlinien wie das Hauptfenster
+BOOL CALLBACK ApplyList(HWND h, LPARAM)
+{
+    if (ClassIs(h, WC_LISTVIEWW)) ApplyControl(h);
     return TRUE;
 }
 
@@ -644,6 +685,8 @@ void ThemeInit(ThemeMode m)
     g_brFooter = CreateSolidBrush(g_pal.footerBg);
     g_mode = m;
     g_dark = Resolve();
+    g_sysWindow = GetSysColor(COLOR_WINDOW);
+    g_sysText = GetSysColor(COLOR_WINDOWTEXT);
     ApplyAppMode();
 }
 
@@ -658,21 +701,46 @@ ThemeMode ThemeGetMode() { return g_mode; }
 bool ThemeUpdate()
 {
     if (pRefreshImmersiveColorPolicyState) pRefreshImmersiveColorPolicyState();
+    const bool wasContrast = g_contrast;
+    const COLORREF window = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT);
     bool d = Resolve();
-    if (d == g_dark) return false;
+    if (d == g_dark && g_contrast == wasContrast && window == g_sysWindow && text == g_sysText) return false;
     g_dark = d;
+    g_sysWindow = window;
+    g_sysText = text;
     ApplyAppMode();
     return true;
 }
 
 bool IsDark() { return g_dark; }
 
+bool IsContrast() { return g_contrast; }
+
+static int Brightness(COLORREF c) { return (GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114) / 1000; }
+
+bool OnDarkGround() { return g_contrast ? Brightness(GetSysColor(COLOR_BTNFACE)) < 128 : g_dark; }
+
+COLORREF ListTextColor(HDC dc, int x, int y)
+{
+    if (g_dark) return g_pal.text;
+    const COLORREF normal = GetSysColor(COLOR_WINDOWTEXT);
+    if (!g_contrast) return normal;
+    // Im Kontrastdesign hat eine ausgewaehlte Zeile eine kraeftige Farbe mit eigener Schriftfarbe: die nehmen,
+    // die sich vom gezeichneten Hintergrund besser abhebt
+    const COLORREF ground = GetPixel(dc, x, y), selected = GetSysColor(COLOR_HIGHLIGHTTEXT);
+    if (ground == CLR_INVALID) return normal;
+    const int g = Brightness(ground);
+    return std::abs(Brightness(selected) - g) > std::abs(Brightness(normal) - g) ? selected : normal;
+}
+
 // Spaltenlinien: Windows zeichnet im Explorer-Stil eigene senkrechte Linien in die Liste, im dunklen Modus
 // zwei Pixel breit (grau und blaeulich) und ein Pixel neben dem Trenner der Kopfzeile, die der letzten Spalte
 // direkt am Rahmen. Sie werden mit dem Hintergrund der jeweiligen Zeile uebermalt (aus dem freien Rand der
 // Nachbarspalte kopiert, so bleiben Auswahl und Hover erhalten) und durch eine Linie genau unter dem Trenner
 // der Kopfzeile ersetzt. Am rechten Rand entfaellt die Linie: dort wird der linke Rand der Zeile gespiegelt,
-// damit der Rahmen einer ausgewaehlten Zeile auf beiden Seiten gleich aussieht.
+// damit der Rahmen einer ausgewaehlten Zeile auf beiden Seiten gleich aussieht. Endet die letzte Spalte schon vorher
+// (Cache-Liste), steht der gespiegelte Rand direkt vor ihrer Linie. Ist die Liste waagerecht gerollt, gibt es links
+// keinen Rand zum Spiegeln: dann gilt der freie Rand der letzten Spalte selbst.
 void ThemeFixColumnLines(HWND list, HDC dc)
 {
     HWND hdr = ListView_GetHeader(list);
@@ -683,20 +751,24 @@ void ThemeFixColumnLines(HWND list, HDC dc)
     MapWindowPoints(nullptr, list, (POINT*)&hr, 2);
     int top = std::max<int>(cr.top, hr.bottom), h = cr.bottom - top;
     if (h <= 0 || cr.right - cr.left < 16) return;
-    int n = Header_GetItemCount(hdr);
+    int n = Header_GetItemCount(hdr), first = INT_MAX;   // first: linker Rand der ersten Spalte
     HBRUSH br = CreateSolidBrush(ColumnLineColor());
+    auto mirror = [&](int right) { for (int j = 0; j < 3; j++) BitBlt(dc, right - j, top, 1, h, dc, cr.left + j, top, SRCCOPY); };
     for (int i = 0; i < n; i++) {
         RECT ir;
         if (!Header_GetItemRect(hdr, i, &ir)) continue;
         MapWindowPoints(hdr, list, (POINT*)&ir, 2);
+        first = std::min<int>(first, ir.left);
         int x = ir.right;                    // Spaltengrenze; Windows zeichnet links davon (x-2, x-1)
         if (x >= cr.right - 3) {             // letzte Spalte reicht bis an den Rahmen
-            for (int j = 0; j < 3; j++) BitBlt(dc, cr.right - 1 - j, top, 1, h, dc, cr.left + j, top, SRCCOPY);
+            if (first == cr.left) mirror(cr.right - 1);
+            else BitBlt(dc, x - 3, top, 3, h, dc, x - 6, top, SRCCOPY);
             continue;
         }
         int x0 = std::max<int>(cr.left, x - 3), w = x - x0;
         if (w <= 0 || x + 1 + w > cr.right) continue;
-        BitBlt(dc, x0, top, w, h, dc, x + 1, top, SRCCOPY);
+        if (i == n - 1 && first == cr.left && x0 - cr.left > 3) mirror(x - 2);
+        else BitBlt(dc, x0, top, w, h, dc, x + 1, top, SRCCOPY);
         RECT l{ x - 1, top, x, cr.bottom };
         FillRect(dc, &l, br);
     }
@@ -734,7 +806,7 @@ bool ThemeDialogMessage(HWND dlg, UINT msg, WPARAM wp, LPARAM lp, INT_PTR* resul
     }
     if (msg == WM_INITDIALOG) {
         TitleBar(dlg);   // auch hell: bei dunklem Windows und Einstellung "Hell" ausdruecklich helle Titelleiste
-        if (g_dark) EnumChildWindows(dlg, ApplyChild, 0);
+        EnumChildWindows(dlg, g_dark ? ApplyChild : ApplyList, 0);
         return false;    // die Dialogprozedur macht weiter
     }
     if (!g_dark) return false;

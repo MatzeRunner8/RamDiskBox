@@ -110,10 +110,8 @@ NTSTATUS RamFs::Create(const VolumeOptions& opt, GlobalCounters* gc, std::unique
 {
     std::unique_ptr<RamFs> self(new (std::nothrow) RamFs());
     if (!self) return STATUS_INSUFFICIENT_RESOURCES;
-    self->opt_ = opt;
     self->gc_ = gc;
     self->capacity_ = opt.capacity;
-    self->label_ = opt.label.substr(0, 32);
     self->heap_ = HeapCreate(0, 0, 0);
     if (!self->heap_) return STATUS_INSUFFICIENT_RESOURCES;
 
@@ -121,18 +119,26 @@ NTSTATUS RamFs::Create(const VolumeOptions& opt, GlobalCounters* gc, std::unique
     ULONG sdLen = 0;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(kRootSddl, SDDL_REVISION_1, &sd, &sdLen))
         return FspNtStatusFromWin32(GetLastError());
-    self->rootSd_.assign((UINT8*)sd, (UINT8*)sd + sdLen);
-    LocalFree(sd);
+    struct SdFree { PSECURITY_DESCRIPTOR p; ~SdFree() { LocalFree(p); } } sdFree{ sd };
 
-    Node* root = self->NewNode();
-    root->attributes = FILE_ATTRIBUTE_DIRECTORY;
-    root->children = new NodeMap;
-    root->creationTime = root->lastAccessTime = root->lastWriteTime = root->changeTime = NowFt();
-    root->indexNumber = self->nextIndex_++;
-    root->sd = self->rootSd_;
-    root->linked = true;
-    root->refs = 1;
-    self->root_ = root;
+    try {
+        self->opt_ = opt;
+        self->label_ = opt.label.substr(0, 32);
+        self->rootSd_.assign((UINT8*)sd, (UINT8*)sd + sdLen);
+        Node* root = self->NewNode();
+        root->attributes = FILE_ATTRIBUTE_DIRECTORY;
+        root->children = new NodeMap;
+        root->creationTime = root->lastAccessTime = root->lastWriteTime = root->changeTime = NowFt();
+        root->indexNumber = self->nextIndex_++;
+        root->sd = self->rootSd_;
+        root->linked = true;
+        root->refs = 1;
+        self->root_ = root;
+        self->compIn_.resize(kChunk);
+        self->compOut_.resize(std::max((size_t)LZ4_compressBound((int)kChunk), ZSTD_compressBound(kChunk)));
+    } catch (const std::bad_alloc&) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     FSP_FSCTL_VOLUME_PARAMS vp;
     memset(&vp, 0, sizeof vp);
@@ -162,6 +168,7 @@ NTSTATUS RamFs::Create(const VolumeOptions& opt, GlobalCounters* gc, std::unique
     // Sonst beim Schliessen zurueckschreiben und verwerfen, damit Images immer vollstaendig sind.
     vp.FlushAndPurgeOnCleanup = (opt.useCache && opt.keepCache) ? 0 : 1;
     vp.AllowOpenInKernelMode = 1;
+    vp.UmFileContextIsFullContext = 1;   // Knoten und Eintrag je Oeffnen (OpenRef)
     wcscpy_s(vp.FileSystemName, sizeof vp.FileSystemName / sizeof(WCHAR), opt.reportNtfs ? L"NTFS" : kAppName);
 
     NTSTATUS st = FspFileSystemCreate((PWSTR)L"" FSP_FSCTL_DISK_DEVICE_NAME, &vp, &kInterface, &self->fs_);
@@ -169,7 +176,8 @@ NTSTATUS RamFs::Create(const VolumeOptions& opt, GlobalCounters* gc, std::unique
     self->fs_->UserContext = self.get();
     self->compLevel_ = std::clamp(opt.compress, 0, 3);
     RamFs* raw = self.get();
-    self->compThread_ = std::thread([raw] { raw->CompressorLoop(); });
+    try { self->compThread_ = std::thread([raw] { raw->CompressorLoop(); }); }
+    catch (const std::exception&) { return STATUS_INSUFFICIENT_RESOURCES; }   // kein neuer Thread moeglich
     out = std::move(self);
     return STATUS_SUCCESS;
 }
@@ -211,7 +219,12 @@ NTSTATUS RamFs::Mount()
     mounted_ = true;
     if (opt_.useCache) {
         nStop_ = false;
-        notifyThread_ = std::thread([this] { NotifierLoop(); });
+        try {
+            // Puffer vorab anlegen: Im Thread selbst darf nichts mehr am Speicher scheitern
+            std::vector<UINT8> buf(64 * 1024), one(sizeof(FSP_FSCTL_NOTIFY_INFO) + 65536);
+            notifyThread_ = std::thread([this, buf = std::move(buf), one = std::move(one)]() mutable { NotifierLoop(buf, one); });
+        }
+        catch (const std::exception&) { Unmount(); return STATUS_INSUFFICIENT_RESOURCES; }
     }
     return STATUS_SUCCESS;
 }
@@ -263,7 +276,7 @@ FsStats RamFs::Stats()
     s.memory = memory_;
     s.files = files_;
     s.dirs = dirs_;
-    s.openHandles = openHandles_;
+    s.openHandles = userHandles_;
     s.bytesRead = bytesRead_;
     s.bytesWritten = bytesWritten_;
     s.readOps = readOps_;
@@ -287,6 +300,13 @@ std::wstring RamFs::Label()
 {
     Shared l(&labelLock_);
     return label_;
+}
+
+void RamFs::SetLabel(std::wstring label) noexcept
+{
+    if (label.size() > 32) label.resize(32);
+    Excl g(&labelLock_);
+    label_.swap(label);
 }
 
 // ======================================================================= Knoten
@@ -362,10 +382,13 @@ void RamFs::Unlink(Node* n)
         ReleaseData(n);
     } else {
         if (n->streams) {
-            std::vector<Node*> list;
-            for (auto& kv : *n->streams) list.push_back(kv.second);
-            n->streams->clear();
-            for (Node* s : list) { s->linked = false; ReleaseData(s); Unref(s); }
+            while (!n->streams->empty()) {   // ohne Allokation: Loeschen muss immer klappen
+                Node* s = n->streams->begin()->second;
+                n->streams->erase(n->streams->begin());
+                s->linked = false;
+                ReleaseData(s);
+                Unref(s);
+            }
         }
         n->parent->children->erase(n->name);
         if (n->IsDir()) dirs_--; else { files_--; ReleaseData(n); }
@@ -462,16 +485,16 @@ bool RamFs::EnsureFolder(const std::wstring& relPath)
                 cur = it->second;
                 continue;
             }
-            Node* n = NewNode();
+            FreshNode n{ *this, NewNode() };
             n->name = comp;
             n->attributes = FILE_ATTRIBUTE_DIRECTORY;
             n->children = new NodeMap;
             n->creationTime = n->lastAccessTime = n->lastWriteTime = n->changeTime = NowFt();
             n->indexNumber = nextIndex_++;
             n->sd = InheritedFolderSd(cur);
-            Link(cur, n);
+            Node* made = n.LinkTo(cur);
             TouchDir(cur);
-            cur = n;
+            cur = made;
         }
         return true;
     } catch (const std::bad_alloc&) {
@@ -520,15 +543,16 @@ void RamFs::FreeChunk(Node* n, size_t i)
 NTSTATUS RamFs::Promote(Node* n, size_t i)
 {
     Chunk& c = n->chunks[i];
-    c.skip = 0;
-    if (!c.p || !c.csize) return STATUS_SUCCESS;
+    if (!c.p || !c.csize) { c.skip = 0; return STATUS_SUCCESS; }
     size_t cap = RawCap(n, i);
     UINT8* raw = AllocBlock(cap);
     if (!raw) return STATUS_INSUFFICIENT_RESOURCES;
-    if (!Unpack(c, raw, cap)) memset(raw, 0, cap);   // darf nicht vorkommen
+    NTSTATUS st = Unpack(c, raw, cap);
+    if (!NT_SUCCESS(st)) { FreeBlock(raw, cap); return st; }   // der komprimierte Block bleibt gueltig
     DropCompressed(c, cap);
     c.p = raw;
     c.csize = 0;
+    c.skip = 0;
     c.algo = 0;
     c.level = 0;
     c.cid = 0;
@@ -544,13 +568,13 @@ void RamFs::FreeData(Node* n)
     n->cap0 = 0;
 }
 
-bool RamFs::Charge(Node* n, UINT64 newAlloc)
+bool RamFs::Charge(Node* n, UINT64 newAlloc, UINT64 credit)
 {
     if (newAlloc > n->allocSize) {
         UINT64 delta = newAlloc - n->allocSize;
         UINT64 cur = used_.load();
         do {
-            if (cur + delta > capacity_.load()) return false;
+            if (cur + delta > capacity_.load() + credit) return false;
         } while (!used_.compare_exchange_weak(cur, cur + delta));
     } else {
         used_ -= n->allocSize - newAlloc;
@@ -559,36 +583,56 @@ bool RamFs::Charge(Node* n, UINT64 newAlloc)
     return true;
 }
 
-void RamFs::Truncate(Node* n, UINT64 newSize)
+void RamFs::FreeChunksFrom(Node* n, size_t keep)
+{
+    if (n->chunks.size() <= keep) return;
+    for (size_t i = keep; i < n->chunks.size(); i++) FreeChunk(n, i);
+    n->chunks.resize(keep);
+    if (keep == 0) {
+        n->cap0 = 0;
+        std::vector<Chunk>().swap(n->chunks);
+    }
+}
+
+NTSTATUS RamFs::Truncate(Node* n, UINT64 newSize)
 {
     n->gen++;
     n->compDirty = true;
     size_t keep = (size_t)((newSize + kChunk - 1) / kChunk);
-    for (size_t i = keep; i < n->chunks.size(); i++) FreeChunk(n, i);
-    if (n->chunks.size() > keep) n->chunks.resize(keep);
-    if (keep == 0) { n->cap0 = 0; n->chunks.shrink_to_fit(); return; }
-    size_t last = keep - 1;
-    size_t in = (size_t)(newSize - (UINT64)last * kChunk);
     // Der Blockvektor kann kuerzer als die Dateigroesse sein (Daten noch im Windows-Cache).
-    if (last < n->chunks.size() && n->chunks[last].p) {
+    if (keep > 0 && keep <= n->chunks.size() && n->chunks[keep - 1].p) {
+        size_t last = keep - 1;
+        size_t in = (size_t)(newSize - (UINT64)last * kChunk);
         size_t cap = RawCap(n, last);
         if (in < cap) {
-            // Hinter dem neuen Dateiende muessen Nullen stehen (spaeteres Verlaengern)
-            if (n->chunks[last].csize && !NT_SUCCESS(Promote(n, last))) return;
+            // Hinter dem neuen Dateiende muessen Nullen stehen (spaeteres Verlaengern). Ein komprimierter
+            // Block muss dafuer erst entpackt werden; das kann scheitern und kommt deshalb vor allem anderen.
+            NTSTATUS st = Promote(n, last);
+            if (!NT_SUCCESS(st)) return st;
             memset(n->chunks[last].p + in, 0, cap - in);
         }
     }
+    FreeChunksFrom(n, keep);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS RamFs::SetSize(Node* n, UINT64 newSize, bool setAlloc)
 {
+    // Groesse und Belegung erst uebernehmen, wenn alles geklappt hat
     if (setAlloc) {
         UINT64 a = RoundUp(newSize, kAllocUnit);
+        if (n->fileSize > a) {
+            NTSTATUS st = Truncate(n, a);
+            if (!NT_SUCCESS(st)) return st;
+            n->fileSize = a;
+        }
         if (!Charge(n, a)) return STATUS_DISK_FULL;
-        if (n->fileSize > a) { Truncate(n, a); n->fileSize = a; }
     } else {
         if (newSize > n->allocSize && !Charge(n, RoundUp(newSize, kAllocUnit))) return STATUS_DISK_FULL;
-        if (newSize < n->fileSize) Truncate(n, newSize);
+        if (newSize < n->fileSize) {
+            NTSTATUS st = Truncate(n, newSize);
+            if (!NT_SUCCESS(st)) return st;
+        }
         n->fileSize = newSize;
     }
     return STATUS_SUCCESS;
@@ -599,7 +643,10 @@ NTSTATUS RamFs::EnsureRange(Node* n, UINT64 off, UINT64 end)
     n->gen++;
     n->compDirty = true;
     size_t need = (size_t)((end + kChunk - 1) / kChunk);
-    if (n->chunks.size() < need) n->chunks.resize(need);
+    if (n->chunks.size() < need) {
+        try { n->chunks.resize(need); }
+        catch (const std::exception&) { return STATUS_INSUFFICIENT_RESOURCES; }   // Vektor ist unveraendert
+    }
     size_t first = (size_t)(off / kChunk), last = (size_t)((end - 1) / kChunk);
     for (size_t i = first; i <= last; i++) {
         Chunk& c = n->chunks[i];
@@ -634,7 +681,8 @@ NTSTATUS RamFs::EnsureRange(Node* n, UINT64 off, UINT64 end)
     return STATUS_SUCCESS;
 }
 
-void RamFs::ReadRange(Node* n, UINT64 off, UINT8* dst, size_t len)
+// Ein Fehler (z. B. kein Speicher zum Entpacken) wird gemeldet; nie Nullen statt der Daten liefern.
+NTSTATUS RamFs::ReadRange(Node* n, UINT64 off, UINT8* dst, size_t len)
 {
     // Je Thread der zuletzt entpackte Block (kleine Lesevorgaenge im selben Block)
     thread_local UINT64 lastCid = 0;
@@ -651,18 +699,20 @@ void RamFs::ReadRange(Node* n, UINT64 off, UINT8* dst, size_t len)
             if (c->csize) {
                 if (in == 0 && k == cap) {
                     // ganzer Block: direkt ins Ziel entpacken
-                    if (!Unpack(*c, dst, cap)) memset(dst, 0, k);
+                    NTSTATUS st = Unpack(*c, dst, cap);
+                    if (!NT_SUCCESS(st)) return st;
                     dst += k; off += k; len -= k;
                     continue;
                 }
                 if (lastCid != c->cid || unpacked.size() < kChunk) {
-                    if (unpacked.size() < kChunk) unpacked.resize(kChunk);
-                    if (!Unpack(*c, unpacked.data(), cap)) {
-                        memset(unpacked.data(), 0, cap);
-                        lastCid = 0;
-                    } else {
-                        lastCid = c->cid;
+                    if (unpacked.size() < kChunk) {
+                        try { unpacked.resize(kChunk); }
+                        catch (const std::bad_alloc&) { return STATUS_INSUFFICIENT_RESOURCES; }
                     }
+                    lastCid = 0;   // der Puffer wird jetzt ueberschrieben
+                    NTSTATUS st = Unpack(*c, unpacked.data(), cap);
+                    if (!NT_SUCCESS(st)) return st;
+                    lastCid = c->cid;
                 }
                 src = unpacked.data();
             }
@@ -676,6 +726,7 @@ void RamFs::ReadRange(Node* n, UINT64 off, UINT8* dst, size_t len)
         }
         dst += k; off += k; len -= k;
     }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS RamFs::WriteRange(Node* n, UINT64 off, const UINT8* src, size_t len)
@@ -697,9 +748,13 @@ NTSTATUS RamFs::WriteRange(Node* n, UINT64 off, const UINT8* src, size_t len)
 namespace {
 constexpr int kLz4HcLevel = 6;    // Stufe "normal"
 constexpr int kZstdLevel = 6;     // Stufe "stark"
+// Nummer des naechsten komprimierten Blocks. Ein Zaehler fuer alle Laufwerke des Prozesses: Der
+// Zwischenspeicher in ReadRange gehoert dem Thread, nicht dem Laufwerk. Zaehlte jedes Laufwerk fuer sich,
+// lieferte der Zwischenspeicher bei gleicher Nummer den Block eines anderen (oder schon ausgehaengten) Laufwerks.
+std::atomic<UINT64> g_blockSerial{ 0 };
 }
 
-bool RamFs::Unpack(const Chunk& c, UINT8* dst, size_t cap)
+NTSTATUS RamFs::Unpack(const Chunk& c, UINT8* dst, size_t cap)
 {
     if (c.algo == 2) {
         struct Dctx {
@@ -708,11 +763,11 @@ bool RamFs::Unpack(const Chunk& c, UINT8* dst, size_t cap)
         };
         thread_local Dctx d;
         if (!d.p) d.p = ZSTD_createDCtx();
-        if (!d.p) return false;
+        if (!d.p) return STATUS_INSUFFICIENT_RESOURCES;
         size_t r = ZSTD_decompressDCtx(d.p, dst, cap, c.p, c.csize);
-        return !ZSTD_isError(r) && r == cap;
+        return !ZSTD_isError(r) && r == cap ? STATUS_SUCCESS : STATUS_DATA_ERROR;
     }
-    return LZ4_decompress_safe((const char*)c.p, (char*)dst, (int)c.csize, (int)cap) == (int)cap;
+    return LZ4_decompress_safe((const char*)c.p, (char*)dst, (int)c.csize, (int)cap) == (int)cap ? STATUS_SUCCESS : STATUS_DATA_ERROR;
 }
 
 void RamFs::DropCompressed(Chunk& c, size_t cap)
@@ -730,8 +785,12 @@ void RamFs::SetCompression(int level)
     if (level > 3) level = 3;
     int old = compLevel_.exchange(level);
     opt_.compress = level;
-    // Vorhandene Bloecke im Hintergrund auf die neue Stufe bringen (bei "aus": entpacken)
-    if (level != old) EnqueueAll();
+    // Vorhandene Bloecke im Hintergrund auf die neue Stufe bringen (bei "aus": entpacken). Reicht der Speicher
+    // fuer die Liste nicht, bleiben sie lesbar, wie sie sind; die Stufe gilt dann ab der naechsten Aenderung.
+    if (level != old) {
+        try { EnqueueAll(); }
+        catch (const std::bad_alloc&) {}
+    }
 }
 
 void RamFs::EnqueueCompress(Node* n, bool immediate)
@@ -739,11 +798,15 @@ void RamFs::EnqueueCompress(Node* n, bool immediate)
     if (n->IsDir() || qStop_.load()) return;
     if (n->queued.exchange(true)) return;
     Ref(n);
-    {
+    try {
         std::lock_guard<std::mutex> g(qMu_);
         // sofort faellige vorne, verzoegerte hinten (Temp-Dateien werden oft gleich wieder geloescht)
         if (immediate) queue_.emplace_front(n, 0ull);
         else queue_.emplace_back(n, GetTickCount64() + kCompressDelayMs);
+    } catch (const std::bad_alloc&) {   // kein Speicher fuer den Eintrag: Datei bleibt vorerst unkomprimiert
+        n->queued = false;
+        Unref(n);
+        return;
     }
     qCv_.notify_one();
 }
@@ -772,9 +835,10 @@ void RamFs::EnqueueAll()
     }
 }
 
-void RamFs::CompressNode(Node* n, void* fastState, void* hcState, void* zctx, std::vector<char>& out)
+void RamFs::CompressNode(Node* n, void* fastState, void* hcState, void* zctx)
 {
-    thread_local std::vector<char> copy(kChunk);
+    std::vector<char>& copy = compIn_;
+    std::vector<char>& out = compOut_;
     for (size_t i = 0;; i++) {
         int level = compLevel_.load();
         if (qStop_.load()) return;
@@ -791,7 +855,7 @@ void RamFs::CompressNode(Node* n, void* fastState, void* hcState, void* zctx, st
             cap = RawCap(n, i);
             if (c.csize) {
                 if (c.level == level) continue;          // schon in der gewuenschten Stufe
-                if (!Unpack(c, (UINT8*)copy.data(), cap)) continue;
+                if (!NT_SUCCESS(Unpack(c, (UINT8*)copy.data(), cap))) continue;
                 wasComp = true;
             } else {
                 if (level == 0 || c.skip || cap < 1024) continue;
@@ -840,7 +904,7 @@ void RamFs::CompressNode(Node* n, void* fastState, void* hcState, void* zctx, st
         c.csize = (UINT32)cs;
         c.algo = level == 3 ? 2 : 1;
         c.level = (UINT8)level;
-        c.cid = ++compSerial_;
+        c.cid = ++g_blockSerial;
         memory_ += (size_t)cs;
         compRaw_ += cap;
         compStored_ += (size_t)cs;
@@ -853,7 +917,6 @@ void RamFs::CompressorLoop()
     void* fast = malloc((size_t)LZ4_sizeofState());
     void* hc = malloc((size_t)LZ4_sizeofStateHC());
     ZSTD_CCtx* zctx = ZSTD_createCCtx();
-    std::vector<char> out(std::max((size_t)LZ4_compressBound((int)kChunk), ZSTD_compressBound(kChunk)));
     for (;;) {
         Node* n = nullptr;
         {
@@ -872,7 +935,7 @@ void RamFs::CompressorLoop()
         }
         if (!n) break;
         n->queued = false;   // neue Aenderungen duerfen wieder einreihen
-        if (fast && hc && zctx) CompressNode(n, fast, hc, zctx, out);
+        if (fast && hc && zctx) CompressNode(n, fast, hc, zctx);
         Unref(n);
     }
     free(fast);
@@ -896,11 +959,8 @@ NTSTATUS RamFs::GetVolumeInfo(FSP_FILE_SYSTEM* fs, FSP_FSCTL_VOLUME_INFO* vi)
 
 NTSTATUS RamFs::SetVolumeLabel(FSP_FILE_SYSTEM* fs, PWSTR label, FSP_FSCTL_VOLUME_INFO* vi)
 {
-    RamFs* s = Self(fs);
-    {
-        Excl l(&s->labelLock_);
-        s->label_ = std::wstring(label ? label : L"").substr(0, 32);
-    }
+    try { Self(fs)->SetLabel(label ? label : L""); }
+    catch (const std::bad_alloc&) { return STATUS_INSUFFICIENT_RESOURCES; }
     return GetVolumeInfo(fs, vi);
 }
 
@@ -935,6 +995,22 @@ NTSTATUS RamFs::GetSecurityByName(FSP_FILE_SYSTEM* fs, PWSTR name, PUINT32 pattr
     }
 }
 
+RamFs::FreshRef::FreshRef(RamFs& f) : fs(f), r((OpenRef*)HeapAlloc(f.heap_, 0, sizeof(OpenRef)))
+{
+    if (!r) throw std::bad_alloc();
+    *r = OpenRef();
+}
+
+void RamFs::FreshRef::Give(Node* n, PVOID* pctx)
+{
+    auto* c = (FSP_FSCTL_TRANSACT_FULL_CONTEXT*)pctx;
+    c->UserContext = (UINT64)(UINT_PTR)n;
+    c->UserContext2 = (UINT64)(UINT_PTR)r;
+    r = nullptr;
+    fs.Ref(n);
+    fs.userHandles_++;
+}
+
 NTSTATUS RamFs::CreateCb(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32 grantedAccess,
     UINT32 attrs, PSECURITY_DESCRIPTOR sd, UINT64 allocSize, PVOID* pctx, FSP_FSCTL_FILE_INFO* fi)
 {
@@ -950,19 +1026,20 @@ NTSTATUS RamFs::CreateCb(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, 
         if (NT_SUCCESS(st)) return STATUS_OBJECT_NAME_COLLISION;
         if (st != STATUS_OBJECT_NAME_NOT_FOUND || !parent) return st;
 
-        Node* n;
+        FreshNode fresh{ *s, nullptr };
+        FreshRef ref(*s);
         UINT64 now = NowFt();
         if (!pp.stream.empty()) {
             if (isDir) return STATUS_NOT_A_DIRECTORY;
             if (pp.stream.size() > 255) return STATUS_OBJECT_NAME_INVALID;
-            n = s->NewNode();
+            Node* n = fresh.n = s->NewNode();
             n->isStream = true;
             n->name = pp.stream;
             Node* m = parent;
             m->lastWriteTime = m->changeTime = now;
         } else {
             if (pp.comps.back().size() > 255) return STATUS_OBJECT_NAME_INVALID;
-            n = s->NewNode();
+            Node* n = fresh.n = s->NewNode();
             n->name = pp.comps.back();
             if (isDir) {
                 n->attributes = (attrs | FILE_ATTRIBUTE_DIRECTORY) & ~FILE_ATTRIBUTE_NORMAL;
@@ -979,16 +1056,13 @@ NTSTATUS RamFs::CreateCb(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, 
             n->creationTime = n->lastAccessTime = n->lastWriteTime = n->changeTime = now;
             n->indexNumber = s->nextIndex_++;
         }
-        s->Link(parent, n);
+        Node* n = fresh.LinkTo(parent);
         if (!isDir && allocSize && !s->Charge(n, RoundUp(allocSize, kAllocUnit))) {
             s->Unlink(n);
             return STATUS_DISK_FULL;
         }
         if (!n->isStream) s->TouchDir(parent);
-        s->Ref(n);
-        s->openHandles_++;
-        s->userHandles_++;
-        *pctx = n;
+        ref.Give(n, pctx);
         FillInfo(n, fi);
         BypassCacheForCopyTarget(s->opt_.useCache, isDir, createOptions, grantedAccess);
         return STATUS_SUCCESS;
@@ -1008,10 +1082,7 @@ NTSTATUS RamFs::Open(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT
         Node* n;
         NTSTATUS st = s->Find(pp, &n, nullptr);
         if (!NT_SUCCESS(st)) return st;
-        s->Ref(n);
-        s->openHandles_++;
-        s->userHandles_++;
-        *pctx = n;
+        FreshRef(*s).Give(n, pctx);
         Shared nl(&n->lock);
         FillInfo(n, fi);
         BypassCacheForCopyTarget(s->opt_.useCache, n->IsDir(), createOptions, grantedAccess);
@@ -1025,23 +1096,30 @@ NTSTATUS RamFs::Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attrs, BOOLEAN 
     UINT64 allocSize, FSP_FSCTL_FILE_INFO* fi)
 {
     RamFs* s = Self(fs);
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     Node* m = n->Main();
     Excl tl(&s->tree_);
     // Ueberschreiben der Hauptdatei entfernt benannte Streams ohne offene Handles (wie NTFS).
+    std::vector<Node*> drop;
+    UINT64 dropAlloc = 0;
     if (!n->isStream && n->streams) {
-        std::vector<Node*> drop;
+        try { drop.reserve(n->streams->size()); }
+        catch (const std::bad_alloc&) { return STATUS_INSUFFICIENT_RESOURCES; }
         for (auto& kv : *n->streams)
-            if (kv.second->refs.load() == 1) drop.push_back(kv.second);
-        for (Node* x : drop) s->Unlink(x);
+            if (kv.second->refs.load() == 1) { drop.push_back(kv.second); dropAlloc += kv.second->allocSize; }
     }
-    NTSTATUS st;
     {
         Excl nl(&n->lock);
-        s->Truncate(n, 0);
+        // Erst die neue Belegung sichern (die der alten Daten und Streams wird dabei mitgerechnet),
+        // dann verwerfen: Ist das Laufwerk zu voll, bleibt die Datei unveraendert.
+        if (!s->Charge(n, RoundUp(allocSize, kAllocUnit), dropAlloc)) {
+            FillInfo(n, fi);
+            return STATUS_DISK_FULL;
+        }
+        s->Truncate(n, 0);   // ganz leeren kann nicht scheitern
         n->fileSize = 0;
-        st = s->Charge(n, RoundUp(allocSize, kAllocUnit)) ? STATUS_SUCCESS : STATUS_DISK_FULL;
     }
+    for (Node* x : drop) s->Unlink(x);
     {
         Excl ml(&m->lock);
         if (!n->isStream) {
@@ -1053,16 +1131,19 @@ NTSTATUS RamFs::Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attrs, BOOLEAN 
         m->lastAccessTime = m->lastWriteTime = m->changeTime = now;
     }
     FillInfo(n, fi);
-    return st;
+    return STATUS_SUCCESS;
 }
 
 VOID RamFs::Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, ULONG flags)
 {
     (void)name;
     RamFs* s = Self(fs);
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     Node* m = n->Main();
-    if (s->userHandles_.load() > 0) s->userHandles_--;
+    if (OpenRef* r = RefOf(ctx); r->counted) {
+        r->counted = false;
+        s->userHandles_--;
+    }
     // Eigener Zugriff des Benachrichtigungs-Threads (RefreshMetadata): keine Zeitstempel setzen und
     // nicht erneut auffrischen. Datenaenderungen anderer Handles (SetLastWriteTime) gelten weiter.
     if (n->refreshing && !(flags & (FspCleanupSetLastWriteTime | FspCleanupDelete))) return;
@@ -1078,7 +1159,7 @@ VOID RamFs::Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, ULONG flags)
     }
     if (flags & FspCleanupSetAllocationSize) {
         Excl nl(&n->lock);
-        s->SetSize(n, RoundUp(n->fileSize, kAllocUnit), true);
+        s->SetSize(n, RoundUp(n->fileSize, kAllocUnit), true);   // gibt nur ueberzaehlige Belegung frei
     }
     if (flags & FspCleanupDelete) {
         Excl tl(&s->tree_);
@@ -1090,7 +1171,10 @@ VOID RamFs::Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, ULONG flags)
             return;
         }
     }
-    if (modified && s->opt_.useCache) s->QueueNotify(n);
+    if (modified && s->opt_.useCache) {
+        try { s->QueueNotify(n); }
+        catch (const std::bad_alloc&) {}   // nur die Anzeige der neuen Zeitstempel verzoegert sich
+    }
     // Geaenderte Datei nach kurzer Pause im Hintergrund komprimieren
     if (n->compDirty && s->compLevel_.load() > 0 && n->linked) {
         n->compDirty = false;
@@ -1134,10 +1218,13 @@ void RamFs::QueueNotify(Node* n)
         p = NotifyPath(keepCache ? (m->parent ? m->parent : root_) : n);
         if (keepCache) Ref(n);
     }
-    {
+    try {
         std::lock_guard<std::mutex> g(nMu_);
-        if (keepCache) fQ_.push_back(n);
         nQ_.push_back(std::move(p));
+        if (keepCache) fQ_.push_back(n);
+    } catch (const std::bad_alloc&) {
+        if (keepCache) Unref(n);
+        throw;
     }
     nCv_.notify_one();
 }
@@ -1161,10 +1248,8 @@ bool RamFs::RefreshMetadata(const std::wstring& path)
     return ok != FALSE;
 }
 
-void RamFs::NotifierLoop()
+void RamFs::NotifierLoop(std::vector<UINT8>& buf, std::vector<UINT8>& one)
 {
-    std::vector<UINT8> buf(64 * 1024);
-    std::vector<UINT8> one(sizeof(FSP_FSCTL_NOTIFY_INFO) + 65536);
     for (;;) {
         std::vector<std::wstring> batch;
         std::vector<Node*> refresh;
@@ -1178,17 +1263,21 @@ void RamFs::NotifierLoop()
         for (size_t i = 0; i < refresh.size(); i++) {
             Node* n = refresh[i];
             if (i > 0 && refresh[i - 1] == n) { Unref(n); continue; }
-            std::wstring p;
-            {
-                Shared tl(&tree_);
-                if (n->Main()->linked) p = NotifyPath(n);
-            }
-            if (!p.empty() && !nStop_) {
-                n->refreshing = true;
-                bool ok = RefreshMetadata(p);
-                n->refreshing = false;
-                if (!ok) batch.push_back(p);   // nicht moeglich (z. B. Datei wird geloescht): bisheriger Weg
-            }
+            try {
+                std::wstring p;
+                {
+                    Shared tl(&tree_);
+                    if (n->Main()->linked) p = NotifyPath(n);
+                }
+                if (!p.empty() && !nStop_) {
+                    n->refreshing = true;
+                    bool ok = false;
+                    try { ok = RefreshMetadata(p); }
+                    catch (const std::bad_alloc&) {}
+                    n->refreshing = false;
+                    if (!ok) batch.push_back(p);   // nicht moeglich (z. B. Datei wird geloescht): bisheriger Weg
+                }
+            } catch (const std::bad_alloc&) {}   // nur die Anzeige der neuen Metadaten verzoegert sich
             Unref(n);
         }
         {
@@ -1226,19 +1315,22 @@ void RamFs::NotifierLoop()
 VOID RamFs::Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
 {
     RamFs* s = Self(fs);
-    s->openHandles_--;
-    s->Unref((Node*)ctx);
+    OpenRef* r = RefOf(ctx);
+    if (r->counted) s->userHandles_--;   // vom Treiber nach dem Open noch abgewiesen
+    HeapFree(s->heap_, 0, r);
+    s->Unref(NodeOf(ctx));
 }
 
 NTSTATUS RamFs::Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len, PULONG pbt)
 {
     RamFs* s = Self(fs);
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     Shared nl(&n->lock);
     if (off >= n->fileSize) { *pbt = 0; return STATUS_END_OF_FILE; }
     UINT64 end = std::min<UINT64>(off + len, n->fileSize);
     size_t cnt = (size_t)(end - off);
-    s->ReadRange(n, off, (UINT8*)buf, cnt);
+    NTSTATUS st = s->ReadRange(n, off, (UINT8*)buf, cnt);
+    if (!NT_SUCCESS(st)) { *pbt = 0; return st; }
     *pbt = (ULONG)cnt;
     s->bytesRead_ += cnt; s->readOps_++;
     if (s->gc_) { s->gc_->bytesRead += cnt; s->gc_->readOps++; }
@@ -1249,9 +1341,11 @@ NTSTATUS RamFs::Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULO
     BOOLEAN writeToEnd, BOOLEAN constrained, PULONG pbt, FSP_FSCTL_FILE_INFO* fi)
 {
     RamFs* s = Self(fs);
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     try {
         Excl nl(&n->lock);
+        const UINT64 oldAlloc = n->allocSize;
+        UINT64 newSize = n->fileSize;
         if (constrained) {
             if (off >= n->fileSize) { *pbt = 0; FillInfo(n, fi); return STATUS_SUCCESS; }
             if (off + len > n->fileSize) len = (ULONG)(n->fileSize - off);
@@ -1259,12 +1353,18 @@ NTSTATUS RamFs::Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULO
             if (writeToEnd) off = n->fileSize;
             UINT64 end = off + len;
             if (end > n->fileSize) {
-                NTSTATUS st = s->SetSize(n, end, false);
-                if (!NT_SUCCESS(st)) return st;
+                if (end > n->allocSize && !s->Charge(n, RoundUp(end, kAllocUnit))) return STATUS_DISK_FULL;
+                newSize = end;
             }
         }
         NTSTATUS st = s->WriteRange(n, off, (const UINT8*)buf, len);
-        if (!NT_SUCCESS(st)) return st;
+        if (!NT_SUCCESS(st)) {
+            // Kein Speicher fuer die Bloecke: Groesse, Belegung und Inhalt bleiben wie vorher
+            s->FreeChunksFrom(n, (size_t)((n->fileSize + kChunk - 1) / kChunk));
+            s->Charge(n, oldAlloc);
+            return st;
+        }
+        n->fileSize = newSize;
         *pbt = len;
         s->bytesWritten_ += len; s->writeOps_++;
         if (s->gc_) { s->gc_->bytesWritten += len; s->gc_->writeOps++; }
@@ -1278,8 +1378,7 @@ NTSTATUS RamFs::Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULO
 NTSTATUS RamFs::Flush(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* fi)
 {
     (void)fs;
-    if (ctx) {
-        Node* n = (Node*)ctx;
+    if (Node* n = NodeOf(ctx)) {   // ohne Knoten: das ganze Laufwerk
         Shared nl(&n->lock);
         FillInfo(n, fi);
     }
@@ -1289,7 +1388,7 @@ NTSTATUS RamFs::Flush(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* fi)
 NTSTATUS RamFs::GetFileInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* fi)
 {
     (void)fs;
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     Shared nl(&n->lock);
     FillInfo(n, fi);
     return STATUS_SUCCESS;
@@ -1299,11 +1398,13 @@ NTSTATUS RamFs::SetBasicInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attrs, UINT6
     UINT64 wt, UINT64 cht, FSP_FSCTL_FILE_INFO* fi)
 {
     (void)fs;
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     Node* m = n->Main();
     {
         Excl ml(&m->lock);
-        if (attrs != INVALID_FILE_ATTRIBUTES && attrs != 0) {   // 0 = keine Aenderung (wie NTFS)
+        // "Keine Aenderung" (0 bei Windows) meldet WinFsp als INVALID_FILE_ATTRIBUTES; 0 heisst hier, dass
+        // alle Attribute wegfallen: Ein Programm hat FILE_ATTRIBUTE_NORMAL gesetzt.
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
             UINT32 keep = m->attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
             m->attributes = (attrs & ~(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_REPARSE_POINT)) | keep;
         }
@@ -1320,7 +1421,7 @@ NTSTATUS RamFs::SetFileSize(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT64 newSize, BOOL
     FSP_FSCTL_FILE_INFO* fi)
 {
     RamFs* s = Self(fs);
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     Excl nl(&n->lock);
     NTSTATUS st = s->SetSize(n, newSize, setAlloc != FALSE);
     FillInfo(n, fi);
@@ -1331,7 +1432,7 @@ NTSTATUS RamFs::CanDelete(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name)
 {
     (void)name;
     RamFs* s = Self(fs);
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     Shared tl(&s->tree_);
     if (n->IsDir() && n->children && !n->children->empty()) return STATUS_DIRECTORY_NOT_EMPTY;
     return STATUS_SUCCESS;
@@ -1341,7 +1442,7 @@ NTSTATUS RamFs::Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, PWSTR newName
 {
     (void)name;
     RamFs* s = Self(fs);
-    Node* n = (Node*)ctx;
+    Node* n = NodeOf(ctx);
     try {
         if (n->isStream) return STATUS_INVALID_PARAMETER;
         ParsedPath np;
@@ -1358,7 +1459,7 @@ NTSTATUS RamFs::Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, PWSTR newName
         Node* newParent = cur;
         for (Node* p = newParent; p; p = p->parent)
             if (p == n) return STATUS_INVALID_PARAMETER;
-        std::wstring leaf(np.comps.back());
+        std::wstring leaf(np.comps.back()), name2(leaf);   // ab hier wird kein Speicher mehr angefordert
         auto it = newParent->children->find(std::wstring_view(leaf));
         if (it != newParent->children->end() && it->second != n) {
             if (!replace) return STATUS_OBJECT_NAME_COLLISION;
@@ -1368,10 +1469,12 @@ NTSTATUS RamFs::Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, PWSTR newName
         }
         Node* oldParent = n->parent;
         auto self = oldParent->children->find(std::wstring_view(n->name));
-        if (self != oldParent->children->end() && self->second == n) oldParent->children->erase(self);
-        n->name = leaf;
+        if (self == oldParent->children->end() || self->second != n) return STATUS_OBJECT_NAME_NOT_FOUND;
+        auto entry = oldParent->children->extract(self);
+        entry.key().swap(leaf);
+        n->name.swap(name2);
         n->parent = newParent;
-        newParent->children->emplace(n->name, n);
+        newParent->children->insert(std::move(entry));
         s->TouchDir(oldParent);
         if (newParent != oldParent) s->TouchDir(newParent);
         return STATUS_SUCCESS;
@@ -1383,7 +1486,7 @@ NTSTATUS RamFs::Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, PWSTR newName
 NTSTATUS RamFs::GetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, PSECURITY_DESCRIPTOR sd, SIZE_T* psdSize)
 {
     RamFs* s = Self(fs);
-    Node* m = ((Node*)ctx)->Main();
+    Node* m = NodeOf(ctx)->Main();
     Shared ml(&m->lock);
     const std::vector<UINT8>& v = m->sd.empty() ? s->rootSd_ : m->sd;
     if (v.size() > *psdSize) {
@@ -1398,7 +1501,7 @@ NTSTATUS RamFs::GetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, PSECURITY_DESCRIPTOR
 NTSTATUS RamFs::SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION si, PSECURITY_DESCRIPTOR mod)
 {
     RamFs* s = Self(fs);
-    Node* m = ((Node*)ctx)->Main();
+    Node* m = NodeOf(ctx)->Main();
     try {
         Excl ml(&m->lock);
         if (m->sd.empty()) m->sd = s->rootSd_;
@@ -1434,7 +1537,7 @@ NTSTATUS RamFs::ReadDirectory(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR pattern, PWS
 {
     (void)pattern;
     RamFs* s = Self(fs);
-    Node* d = (Node*)ctx;
+    Node* d = NodeOf(ctx);
     if (!d->IsDir() || !d->children) return STATUS_NOT_A_DIRECTORY;
     Shared tl(&s->tree_);
     if (d != s->root_ && d->parent) {
@@ -1458,7 +1561,7 @@ NTSTATUS RamFs::ReadDirectory(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR pattern, PWS
 NTSTATUS RamFs::GetDirInfoByName(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR fileName, FSP_FSCTL_DIR_INFO* di)
 {
     RamFs* s = Self(fs);
-    Node* d = (Node*)ctx;
+    Node* d = NodeOf(ctx);
     if (!d->IsDir() || !d->children) return STATUS_NOT_A_DIRECTORY;
     Shared tl(&s->tree_);
     auto it = d->children->find(std::wstring_view(fileName));
@@ -1479,7 +1582,8 @@ NTSTATUS RamFs::GetReparsePointByName(FSP_FILE_SYSTEM* fs, PVOID context, PWSTR 
     (void)context; (void)isDir;
     RamFs* s = Self(fs);
     ParsedPath pp;
-    if (!ParsePath(name, pp)) return STATUS_OBJECT_NAME_INVALID;
+    try { if (!ParsePath(name, pp)) return STATUS_OBJECT_NAME_INVALID; }
+    catch (const std::bad_alloc&) { return STATUS_INSUFFICIENT_RESOURCES; }
     Node* n;
     NTSTATUS st = s->Find(pp, &n, nullptr);
     if (!NT_SUCCESS(st)) return st;
@@ -1508,7 +1612,7 @@ NTSTATUS RamFs::ResolveReparsePoints(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 idx
 NTSTATUS RamFs::GetReparsePoint(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, PVOID buf, PSIZE_T psize)
 {
     (void)fs; (void)name;
-    Node* m = ((Node*)ctx)->Main();
+    Node* m = NodeOf(ctx)->Main();
     Shared ml(&m->lock);
     if (!(m->attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return STATUS_NOT_A_REPARSE_POINT;
     if (m->reparse.size() > *psize) return STATUS_BUFFER_TOO_SMALL;
@@ -1521,7 +1625,7 @@ NTSTATUS RamFs::SetReparsePoint(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, PVOI
 {
     (void)name;
     RamFs* s = Self(fs);
-    Node* m = ((Node*)ctx)->Main();
+    Node* m = NodeOf(ctx)->Main();
     try {
         if (size < 8) return STATUS_IO_REPARSE_DATA_INVALID;
         Excl tl(&s->tree_);
@@ -1547,7 +1651,7 @@ NTSTATUS RamFs::DeleteReparsePoint(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, P
 {
     (void)name;
     RamFs* s = Self(fs);
-    Node* m = ((Node*)ctx)->Main();
+    Node* m = NodeOf(ctx)->Main();
     Excl tl(&s->tree_);
     if (!(m->attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return STATUS_NOT_A_REPARSE_POINT;
     NTSTATUS st = FspFileSystemCanReplaceReparsePoint(m->reparse.data(), m->reparse.size(), buf, size);
@@ -1565,7 +1669,7 @@ NTSTATUS RamFs::DeleteReparsePoint(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR name, P
 NTSTATUS RamFs::GetStreamInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, ULONG len, PULONG pbt)
 {
     RamFs* s = Self(fs);
-    Node* m = ((Node*)ctx)->Main();
+    Node* m = NodeOf(ctx)->Main();
     Shared tl(&s->tree_);
     auto add = [&](const std::wstring& nm, Node* x) -> bool {
         union {

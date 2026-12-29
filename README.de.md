@@ -123,22 +123,23 @@ unverändert in den neuen Ordner kopiert werden; Windows unterscheidet bei Datei
 rdbctl list
 rdbctl create R 4G label=RAMDisk folders=Temp image=C:\RAMDisk\R.img
 rdbctl update R 8G autosave=30 compress=max source=D:\Vorlage
+rdbctl update R letter=S            (nur ausgehängt)
 rdbctl dismount R [force] [discard]
 rdbctl mount R
 rdbctl save R [neuer\Pfad.img]
 rdbctl resize R 6G
-rdbctl delete R
+rdbctl delete R [force] [discard]
 rdbctl iostats
 rdbctl lifetime [reset]
 rdbctl settings allowuser on|off
 rdbctl status
-rdbctl quit
+rdbctl quit [discard]
 ```
 
 Optionen für `create`/`update`: `label=`, `folders=`, `image=`, `autosave=Minuten`, `compress=off|fast|normal|max`, `source=Ordner`, `avexclude`, `noload`, `nosave`,
 `nocompress`, `noauto`, `nontfs`, `nocache`, `wipe`, `nomount` (für `update` auch die positiven Formen
 `load save compress auto ntfs cache nowipe noavexclude`). Dienst einrichten/entfernen: `RamDiskBoxSvc.exe install` bzw.
-`uninstall` mit Administratorrechten.
+`uninstall [discard]` mit Administratorrechten; ohne `discard` bricht das Entfernen ab, wenn sich ein Image nicht speichern lässt.
 
 ## Leistung und Grenzen
 

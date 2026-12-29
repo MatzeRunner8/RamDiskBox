@@ -66,11 +66,12 @@ Settings, log and images live next to the EXE. Up to version 1.2 the program was
 ## Command line
 
 ```
-rdbctl list | status | quit
+rdbctl list | status | quit [discard]
 rdbctl create R 4G label=RAMDisk folders=Temp image=C:\RAMDisk\R.img
-rdbctl update|mount|dismount|save|resize|delete R ...
+rdbctl update|mount|dismount|save|resize|delete R ...   (force: despite open files, discard: without saving)
+rdbctl update R letter=S   (only while unmounted)
 rdbctl iostats | lifetime [reset] | settings allowuser on|off
-RamDiskBoxSvc.exe install | uninstall      (administrator)
+RamDiskBoxSvc.exe install | uninstall [discard]      (administrator)
 ```
 
 ## Performance and limits

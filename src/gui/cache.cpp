@@ -4,7 +4,9 @@
 // eigenen Unterordner je Programm und Profil auf einem RamDiskBox-Laufwerk zeigt (z. B. S:\Cache\Chrome-Default).
 // Junctions brauchen keine Administratorrechte. Der Zielordner wird in die Liste "Ordner anlegen" des
 // Laufwerks eingetragen, damit er nach jedem Einhaengen sofort wieder da ist (sonst laufen Browser ohne
-// Datei-Cache). Geloescht wird nur innerhalb des Cache-Ordners, nie ueber Verknuepfungen hinweg.
+// Datei-Cache). Der Zielordner ist immer ein neu angelegter; die INI der Oberflaeche merkt sich unter
+// [CacheLinks], welchen Ordner RamDiskBox fuer welche Verbindung angelegt hat. Geloescht wird nur der bisherige
+// Cache und ein so nachgewiesener eigener Zielordner, nie ueber Verknuepfungen hinweg.
 #include "gui.h"
 #include <tlhelp32.h>
 #include <shlobj.h>
@@ -362,7 +364,8 @@ std::vector<std::wstring> RunningApps(const std::vector<const Entry*>& sel)
 bool UpdateFolders(wchar_t letter, const std::wstring& add, const std::wstring& remove, std::wstring& err)
 {
     const KV* kv = FindVolume(letter);
-    if (!kv) return true;
+    if (!kv && add.empty()) return true;
+    if (!kv) { err = T(S_CD_NO_DRIVE); return false; }
     VolumeConfig c;
     if (!VolumeConfig::FromKV(*kv, c, err)) return false;
     std::vector<std::wstring> list;
@@ -384,32 +387,87 @@ bool UpdateFolders(wchar_t letter, const std::wstring& add, const std::wstring& 
     Message req, resp;
     req.cmd = L"UPDATE";
     req.args = c.ToKV();
-    if (!PipeCall(req, resp, &err)) return false;
+    if (!PipeCall(req, resp, &err, 30000)) return false;   // wartet, falls gerade gespeichert wird
     // FindVolume muss die neue Liste sehen, falls gleich noch ein Eintrag folgt
     for (auto& [name, k] : g_last.sections)
         if (!name.empty() && towupper(name[0]) == towupper(letter)) k[L"folders"] = joined;
     return true;
 }
 
-// Hat RamDiskBox dieses Ziel fuer genau dieses Programm angelegt? Letzter Teil = eigener Ordnername
-// (z. B. Chrome-Default) und der Pfad steht in der Ordnerliste eines RamDiskBox-Laufwerks. So wird nie
-// ein gemeinsam genutzter Ordner wie S:\Temp geleert.
-bool OwnTarget(const std::wstring& target, const std::wstring& key, wchar_t& letter, std::wstring& rel)
+// ----------------------------------------------------------------------- eigene Zielordner
+
+std::wstring Win32Text(DWORD e) { return Win32Message(e ? e : ERROR_GEN_FAILURE); }
+
+const wchar_t kLinkSec[] = L"CacheLinks";   // <Programm-Profil> = <Zielordner>|<Verbindung>
+
+std::wstring LinkKey(const Entry& e)
 {
+    std::wstring k = e.key;
+    for (auto& c : k) if (c == L'=') c = L'_';
+    return k;
+}
+
+std::wstring LinkRecord(const Entry& e, const std::wstring& target) { return target + L"|" + e.path; }
+
+bool SetLinkRecord(const Entry& e, const std::wstring& value)
+{
+    if (value.empty()) return GuiIni().DeleteKey(kLinkSec, LinkKey(e).c_str());
+    return GuiIni().Set(kLinkSec, LinkKey(e).c_str(), value);
+}
+
+// Echter Ordner, und keine Verknuepfung auf dem Weg dorthin
+bool PlainDir(const std::wstring& path)
+{
+    for (size_t p = path.find(L'\\', 3);; p = path.find(L'\\', p + 1)) {
+        DWORD a = GetFileAttributesW(Long(path.substr(0, p)).c_str());
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        if (p == std::wstring::npos) return true;
+    }
+}
+
+// Darf RamDiskBox diesen Zielordner leeren? Nur, wenn record (siehe [CacheLinks]) belegt, dass RamDiskBox ihn fuer
+// diese Verbindung angelegt hat, und wenn dort noch dasselbe RAM-Laufwerk eingehaengt ist: Der Ordner steht in
+// seiner Ordnerliste, die beim Aendern des Buchstabens mit dem Laufwerk umzieht.
+bool OwnTarget(const Entry& e, const std::wstring& target, const std::wstring& record, wchar_t& letter, std::wstring& rel)
+{
+    if (record.empty() || _wcsicmp(record.c_str(), LinkRecord(e, target).c_str()) != 0) return false;
     if (target.size() < 4 || target[1] != L':' || target[2] != L'\\') return false;
-    size_t slash = target.find_last_of(L'\\');
-    if (slash == std::wstring::npos || _wcsicmp(target.c_str() + slash + 1, key.c_str()) != 0) return false;
     letter = (wchar_t)towupper(target[0]);
     rel = target.substr(3);
     const KV* kv = FindVolume(letter);
     if (!kv) return false;
-    auto it = kv->find(L"folders");
-    if (it == kv->end()) return false;
-    for (auto& f : Split(it->second, L';')) if (!_wcsicmp(Trim(f).c_str(), rel.c_str())) return true;
+    auto get = [&](const wchar_t* k) { auto it = kv->find(k); return it == kv->end() ? std::wstring() : it->second; };
+    if (get(L"state") != L"mounted" && get(L"state") != L"saving") return false;
+    for (auto& f : Split(get(L"folders"), L';')) if (!_wcsicmp(Trim(f).c_str(), rel.c_str())) return PlainDir(target);
     return false;
 }
 
-std::wstring Win32Text(DWORD e) { return Win32Message(e ? e : ERROR_GEN_FAILURE); }
+// <root>\<Schluessel> oder <root>\<Schluessel>-<Zahl>: Namen, die FreshTarget vergibt
+bool IsTargetName(const std::wstring& target, const std::wstring& root, const std::wstring& key)
+{
+    const std::wstring base = root + L"\\" + key;
+    if (_wcsnicmp(target.c_str(), base.c_str(), base.size()) != 0) return false;
+    const std::wstring rest = target.substr(base.size());
+    return rest.empty() || (rest.size() > 1 && rest[0] == L'-' && rest.find_first_not_of(L"0123456789", 1) == std::wstring::npos);
+}
+
+// Zielordner fuer e unter root: der schon nachgewiesene eigene oder ein neu angelegter. Ein vorhandener Ordner wird
+// nie uebernommen, auch kein leerer; dann folgt der naechste Name (Chrome-Default-2 ...). created = neu angelegt
+bool FreshTarget(const Entry& e, const std::wstring& root, const std::wstring& record, std::wstring& target, bool& created, std::wstring& why)
+{
+    created = false;
+    if (!CreateDirs(root)) { why = Win32Text(GetLastError()); return false; }
+    for (int i = 1; i < 100; i++) {
+        target = root + L"\\" + e.key + (i > 1 ? L"-" + std::to_wstring(i) : L"");
+        wchar_t l;
+        std::wstring rel;
+        if (OwnTarget(e, target, record, l, rel)) return true;
+        if (CreateDirectoryW(Long(target).c_str(), nullptr)) { created = true; return true; }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) { why = Win32Text(GetLastError()); return false; }
+    }
+    why = Fmt(T(S_CD_NO_NAME), root.c_str());
+    return false;
+}
 
 // ----------------------------------------------------------------------- Dialog
 
@@ -436,15 +494,19 @@ void StartSizes(HWND dlg, DlgState* st)
     if (work.empty()) return;
     auto cancel = st->cancel;
     unsigned gen = st->gen;
-    std::thread([dlg, cancel, gen, work] {
-        for (auto& [i, path] : work) {
-            long long size = 0, files = 0;
-            DirSize(path, size, files, *cancel);
-            if (*cancel) return;
-            auto* r = new SizeResult{ gen, i, size, files };
-            if (!PostMessageW(dlg, WM_SIZE_DONE, 0, (LPARAM)r)) { delete r; return; }
-        }
-    }).detach();
+    try {
+        std::thread([dlg, cancel, gen, work] {
+            try {
+                for (auto& [i, path] : work) {
+                    long long size = 0, files = 0;
+                    DirSize(path, size, files, *cancel);
+                    if (*cancel) return;
+                    auto* r = new SizeResult{ gen, i, size, files };
+                    if (!PostMessageW(dlg, WM_SIZE_DONE, 0, (LPARAM)r)) { delete r; return; }
+                }
+            } catch (const std::exception&) {}   // zu wenig Speicher: Die Groesse bleibt offen
+        }).detach();
+    } catch (const std::exception&) {}
 }
 
 void FillList(HWND dlg, DlgState* st, bool rescan)
@@ -524,15 +586,88 @@ bool CheckRunning(HWND dlg, DlgState* st, const std::vector<size_t>& sel)
     return false;
 }
 
-// Altes, von RamDiskBox angelegtes Ziel aufraeumen (Ordnerliste und Inhalt)
-void DropOwnTarget(const std::wstring& target, const std::wstring& key)
+// Nicht mehr verbundenes Ziel aufraeumen: Inhalt, Ordner, Eintrag in der Ordnerliste und Nachweis. Ist es nicht
+// nachweislich ein eigenes, bleibt alles stehen. Liefert einen Hinweis fuer den Bericht oder nichts.
+std::wstring DropTarget(const Entry& e, const std::wstring& target, const std::wstring& record)
 {
     wchar_t l;
     std::wstring rel, err;
-    if (!OwnTarget(target, key, l, rel)) return;
-    UpdateFolders(l, L"", rel, err);
-    DWORD e = 0;
-    if (IsDir(target)) DeleteTree(target, true, e);
+    if (!OwnTarget(e, target, record, l, rel)) {
+        size_t slash = target.find_last_of(L'\\');   // andere Ziele hat der Benutzer selbst eingerichtet: kein Hinweis noetig
+        bool named = slash != std::wstring::npos && IsTargetName(target, target.substr(0, slash), e.key);
+        return named ? Fmt(T(S_CD_KEPT), e.display.c_str(), target.c_str()) : std::wstring();
+    }
+    DWORD de = 0;
+    if (!DeleteTree(target, true, de)) return Fmt(T(S_CD_CLEAN_FAIL), e.display.c_str(), target.c_str(), Win32Text(de).c_str());
+    if (!UpdateFolders(l, L"", rel, err)) return Fmt(T(S_CD_CLEAN_FAIL), e.display.c_str(), target.c_str(), err.c_str());
+    if (GuiIni().Get(kLinkSec, LinkKey(e).c_str(), L"") == record) SetLinkRecord(e, L"");   // nicht den Nachweis eines neuen Ziels
+    return L"";
+}
+
+// Cache von e nach root verlagern. false = Grund in why, e ist dann wie vorher oder ein normaler, leerer Cache-Ordner
+bool MoveEntry(Entry& e, wchar_t l, const std::wstring& root, std::wstring& why, std::wstring& notes)
+{
+    Detect(e);
+    const bool linked = e.state == State::Linked || e.state == State::Dangling;
+    const std::wstring record = GuiIni().Get(kLinkSec, LinkKey(e).c_str(), L"");
+    auto list = [&](const std::wstring& target) {
+        std::wstring uerr;
+        if (!UpdateFolders(l, target.substr(3), L"", uerr)) notes += L"\n" + Fmt(T(S_CD_FOLDERS_FAIL), e.display.c_str(), uerr.c_str());
+    };
+    if (linked && IsTargetName(e.target, root, e.key)) {   // zeigt schon dorthin
+        if (e.state == State::Dangling) {                  // aber der Ordner fehlt: neu anlegen
+            if (!CreateDirs(root) || !CreateDirectoryW(Long(e.target).c_str(), nullptr)) { why = Win32Text(GetLastError()); return false; }
+            if (!SetLinkRecord(e, LinkRecord(e, e.target))) notes += L"\n" + Fmt(T(S_CD_FAILED_ITEM), e.display.c_str(),
+                Fmt(T(S_CD_RECORD_FAIL), Win32Text(GetLastError()).c_str()).c_str());
+        }
+        list(e.target);
+        return true;
+    }
+    std::wstring target;
+    bool created = false;
+    if (!FreshTarget(e, root, record, target, created, why)) return false;
+    auto undo = [&] {   // der neue Ordner ist noch leer
+        if (created) RemoveDirectoryW(Long(target).c_str());
+        SetLinkRecord(e, record);
+    };
+    if (!SetLinkRecord(e, LinkRecord(e, target))) {
+        why = Fmt(T(S_CD_RECORD_FAIL), Win32Text(GetLastError()).c_str());
+        undo();
+        return false;
+    }
+    const std::wstring oldTarget = linked ? e.target : L"";
+    DWORD err = 0;
+    if (linked) {   // nur die Verknuepfung entfernen, nie ihr Ziel (kann ein fremder, gemeinsam genutzter Ordner sein)
+        if (!RemoveDirectoryW(Long(e.path).c_str())) why = Win32Text(GetLastError());
+    } else if (e.state == State::Folder) {
+        if (!DeleteTree(e.path, true, err)) why = Fmt(T(S_CD_INUSE), Win32Text(err).c_str());
+    }
+    if (why.empty() && !CreateJunction(e.path, target, err)) {
+        why = Win32Text(err);
+        DWORD e2 = 0;
+        if (oldTarget.empty() || !CreateJunction(e.path, oldTarget, e2))
+            CreateDirectoryW(Long(e.path).c_str(), nullptr);   // wenigstens wieder ein normaler Cache-Ordner
+    }
+    if (!why.empty()) { undo(); return false; }
+    list(target);
+    if (!oldTarget.empty()) {
+        std::wstring n = DropTarget(e, oldTarget, record);
+        if (!n.empty()) notes += L"\n" + n;
+    }
+    return true;
+}
+
+// Verbindung von e durch einen normalen, leeren Cache-Ordner ersetzen und das eigene Ziel aufraeumen
+bool RestoreEntry(Entry& e, std::wstring& why, std::wstring& notes)
+{
+    Detect(e);
+    if (e.state != State::Linked && e.state != State::Dangling) return true;
+    if (!RemoveDirectoryW(Long(e.path).c_str())) { why = Win32Text(GetLastError()); return false; }   // nur die Verknuepfung
+    const bool ok = CreateDirectoryW(Long(e.path).c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+    if (!ok) why = Win32Text(GetLastError());
+    std::wstring n = DropTarget(e, e.target, GuiIni().Get(kLinkSec, LinkKey(e).c_str(), L""));
+    if (!n.empty()) notes += L"\n" + n;
+    return ok;
 }
 
 void DoMove(HWND dlg, DlgState* st)
@@ -546,42 +681,14 @@ void DoMove(HWND dlg, DlgState* st)
     if (!CheckRunning(dlg, st, sel)) return;
     std::wstring root = std::wstring(1, l) + L":\\" + base;
     if (MsgBox(dlg, Fmt(T(S_CD_CONFIRM_MOVE), (int)sel.size(), root.c_str()), MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
+    QueryList();   // Zuordnung und Ordnerlisten der Laufwerke jetzt, nicht von der letzten Abfrage
+    if (!FindVolume(l)) { MsgBox(dlg, T(g_online ? S_CD_NO_DRIVE : S_SVC_NONE), MB_ICONWARNING); return; }
     std::wstring report;
     int okCount = 0;
     for (size_t i : sel) {
-        Entry& e = st->entries[i];
-        Detect(e);
-        std::wstring target = root + L"\\" + e.key;
-        std::wstring rel = base + L"\\" + e.key;
-        if ((e.state == State::Linked || e.state == State::Dangling) && !_wcsicmp(e.target.c_str(), target.c_str())) {
-            okCount++;   // zeigt schon dorthin
-            continue;
-        }
-        DWORD err = 0;
         std::wstring why;
-        if (!CreateDirs(target)) {
-            why = Win32Text(GetLastError());
-        } else {
-            std::wstring oldTarget;
-            if (e.state == State::Linked || e.state == State::Dangling) {
-                // nur die Verknuepfung entfernen, nie ihr Ziel (kann ein fremder, gemeinsam genutzter Ordner sein)
-                oldTarget = e.target;
-                if (!RemoveDirectoryW(Long(e.path).c_str())) why = Win32Text(GetLastError());
-            } else if (e.state == State::Folder) {
-                if (!DeleteTree(e.path, true, err)) why = Fmt(T(S_CD_INUSE), Win32Text(err).c_str());
-            }
-            if (why.empty() && !CreateJunction(e.path, target, err)) {
-                why = Win32Text(err);
-                CreateDirectoryW(Long(e.path).c_str(), nullptr);   // wenigstens wieder ein normaler Cache-Ordner
-            }
-            if (why.empty()) {
-                std::wstring uerr;
-                if (!UpdateFolders(l, rel, L"", uerr)) report += L"\n" + Fmt(T(S_CD_FOLDERS_FAIL), e.display.c_str(), uerr.c_str());
-                if (!oldTarget.empty()) DropOwnTarget(oldTarget, e.key);
-                okCount++;
-            }
-        }
-        if (!why.empty()) report += L"\n" + Fmt(T(S_CD_FAILED_ITEM), e.display.c_str(), why.c_str());
+        if (MoveEntry(st->entries[i], l, root, why, report)) okCount++;
+        else report += L"\n" + Fmt(T(S_CD_FAILED_ITEM), st->entries[i].display.c_str(), why.c_str());
     }
     RequestRefresh();
     FillList(dlg, st, false);
@@ -596,23 +703,13 @@ void DoRestore(HWND dlg, DlgState* st)
     if (sel.empty()) { MsgBox(dlg, T(S_CD_SELECT_LINKED), MB_ICONINFORMATION); return; }
     if (!CheckRunning(dlg, st, sel)) return;
     if (MsgBox(dlg, Fmt(T(S_CD_CONFIRM_RESTORE), (int)sel.size()), MB_ICONQUESTION | MB_OKCANCEL) != IDOK) return;
+    QueryList();
     std::wstring report;
     int okCount = 0;
     for (size_t i : sel) {
-        Entry& e = st->entries[i];
-        Detect(e);
-        if (e.state != State::Linked && e.state != State::Dangling) { okCount++; continue; }
-        std::wstring oldTarget = e.target;
-        if (!RemoveDirectoryW(Long(e.path).c_str())) {   // nur die Verknuepfung
-            report += L"\n" + Fmt(T(S_CD_FAILED_ITEM), e.display.c_str(), Win32Text(GetLastError()).c_str());
-            continue;
-        }
-        if (!CreateDirectoryW(Long(e.path).c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-            report += L"\n" + Fmt(T(S_CD_FAILED_ITEM), e.display.c_str(), Win32Text(GetLastError()).c_str());
-            continue;
-        }
-        DropOwnTarget(oldTarget, e.key);   // nur eigene Ziele dieses Programms werden geleert
-        okCount++;
+        std::wstring why;
+        if (RestoreEntry(st->entries[i], why, report)) okCount++;
+        else report += L"\n" + Fmt(T(S_CD_FAILED_ITEM), st->entries[i].display.c_str(), why.c_str());
     }
     RequestRefresh();
     FillList(dlg, st, false);
@@ -685,8 +782,8 @@ INT_PTR CALLBACK CacheProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_NOTIFY: {
         NMHDR* nh = (NMHDR*)lp;
-        if (nh->idFrom == IDC_CACHE_LIST && nh->code == NM_CUSTOMDRAW && st) {
-            // Zustand farbig: gruen = umgeleitet, rot = Ziel fehlt
+        if (nh->idFrom == IDC_CACHE_LIST && nh->code == NM_CUSTOMDRAW && st && !IsContrast()) {
+            // Zustand farbig: gruen = umgeleitet, rot = Ziel fehlt (im Kontrastdesign nur Systemfarben)
             NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)lp;
             LRESULT r = CDRF_DODEFAULT;
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) r = CDRF_NOTIFYITEMDRAW;
@@ -734,6 +831,17 @@ INT_PTR CALLBACK CacheProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 } // namespace
+
+// Zeigt der Cache eines Programms noch auf ein RAM-Laufwerk von RamDiskBox? (g_last ist aktuell)
+bool CacheRedirected()
+{
+    for (const Entry& e : Enumerate()) {
+        if (e.state != State::Linked && e.state != State::Dangling) continue;
+        if ((e.target.size() > 1 && e.target[1] == L':' && FindVolume(e.target[0])) ||
+            _wcsicmp(GuiIni().Get(kLinkSec, LinkKey(e).c_str(), L"").c_str(), LinkRecord(e, e.target).c_str()) == 0) return true;
+    }
+    return false;
+}
 
 void DlgCache(HWND parent)
 {

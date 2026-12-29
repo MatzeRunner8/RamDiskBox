@@ -14,14 +14,9 @@ constexpr UINT64 kAllocUnit = 4096;
 constexpr DWORD kKeepAttrs = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
     FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 
-// Pfade mit \\?\ fuer mehr als MAX_PATH Zeichen
-std::wstring LongPath(const std::wstring& p)
-{
-    if (p.rfind(L"\\\\?\\", 0) == 0) return p;
-    if (p.size() > 2 && p[1] == L':') return L"\\\\?\\" + p;
-    if (p.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + p.substr(2);
-    return p;
-}
+// Handles auch bei einer Ausnahme (Speichermangel) schliessen
+struct FindGuard { HANDLE h; ~FindGuard() { FindClose(h); } };
+struct FileGuard { HANDLE h; ~FileGuard() { CloseHandle(h); } };
 
 UINT64 Ft(const FILETIME& f) { return ((UINT64)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 
@@ -36,6 +31,14 @@ bool AllZero(const UINT8* p, size_t n)
 }
 
 } // namespace
+
+std::wstring LongPath(const std::wstring& p)
+{
+    if (p.rfind(L"\\\\?\\", 0) == 0) return p;
+    if (p.size() > 2 && p[1] == L':') return L"\\\\?\\" + p;
+    if (p.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    return p;
+}
 
 bool RamFs::ImportFolder(const std::wstring& srcIn, ImportStats& st, std::wstring& err)
 {
@@ -59,6 +62,7 @@ bool RamFs::ImportFolder(const std::wstring& srcIn, ImportStats& st, std::wstrin
                 std::wstring pattern = LongPath(dir) + L"\\*";
                 HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
                 if (h == INVALID_HANDLE_VALUE) { st.skipped++; continue; }
+                FindGuard hg{ h };
                 do {
                     std::wstring name = fd.cFileName;
                     if (name == L"." || name == L"..") continue;
@@ -73,7 +77,8 @@ bool RamFs::ImportFolder(const std::wstring& srcIn, ImportStats& st, std::wstrin
                         else st.skipped++;
                         continue;
                     }
-                    Node* n = NewNode();
+                    FreshNode fresh{ *this, NewNode() };
+                    Node* n = fresh.n;
                     n->name = name;
                     n->attributes = fd.dwFileAttributes & kKeepAttrs;
                     n->creationTime = Ft(fd.ftCreationTime);
@@ -84,13 +89,13 @@ bool RamFs::ImportFolder(const std::wstring& srcIn, ImportStats& st, std::wstrin
                     n->sd = InheritedSd(parent, isDir);
                     if (isDir) {
                         n->children = new NodeMap;
-                        Link(parent, n);
+                        fresh.LinkTo(parent);
                         st.dirs++;
                         stack.emplace_back(path, n);
                         continue;
                     }
                     if (!(n->attributes & ~FILE_ATTRIBUTE_ARCHIVE)) n->attributes |= FILE_ATTRIBUTE_ARCHIVE;
-                    Link(parent, n);
+                    fresh.LinkTo(parent);
                     UINT64 size = ((UINT64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                     if (!Charge(n, (size + kAllocUnit - 1) / kAllocUnit * kAllocUnit)) {
                         Unlink(n);
@@ -101,7 +106,8 @@ bool RamFs::ImportFolder(const std::wstring& srcIn, ImportStats& st, std::wstrin
                     HANDLE f = CreateFileW(LongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
                     if (f == INVALID_HANDLE_VALUE) { Unlink(n); st.skipped++; continue; }
-                    bool ok = true;
+                    FileGuard fg{ f };
+                    bool ok = true, noMem = false;
                     {
                         Excl nl(&n->lock);
                         n->fileSize = size;
@@ -112,17 +118,17 @@ bool RamFs::ImportFolder(const std::wstring& srcIn, ImportStats& st, std::wstrin
                             for (DWORD p = 0; p < got; p += (DWORD)kChunk) {
                                 DWORD k = std::min<DWORD>((DWORD)kChunk, got - p);
                                 if (AllZero(buf.data() + p, k)) continue;   // Nullen belegen keinen Speicher
-                                if (!NT_SUCCESS(WriteRange(n, off + p, buf.data() + p, k))) { ok = false; break; }
+                                if (!NT_SUCCESS(WriteRange(n, off + p, buf.data() + p, k))) { ok = false; noMem = true; break; }
                             }
                             off += got;
                         }
                     }
-                    CloseHandle(f);
-                    if (!ok) { Unlink(n); st.skipped++; continue; }
+                    if (!ok) Unlink(n);
+                    if (noMem) throw std::bad_alloc();   // nicht Datei fuer Datei still auslassen
+                    if (!ok) { st.skipped++; continue; }
                     st.files++;
                     st.bytes += size;
                 } while (FindNextFileW(h, &fd));
-                FindClose(h);
             }
         }
         if (compLevel_.load() > 0) EnqueueAll();

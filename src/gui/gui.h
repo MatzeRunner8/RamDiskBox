@@ -40,6 +40,9 @@ std::vector<wchar_t> FreeLetters(wchar_t include);
 const rdb::KV* FindVolume(wchar_t letter);
 std::wstring CurrentTempDir();   // TEMP des Benutzerkontos (Registry, unexpandiert)
 void RequestRefresh();
+void QueryList();                // g_last und g_online sofort auffrischen (hoechstens 2 s), nur nach einer Aktion des Benutzers
+int ActiveRedirects();           // 1 = TEMP/TMP, 2 = Cache von Programmen zeigt auf ein RAM-Laufwerk (Bitmaske)
+bool CacheRedirected();
 
 bool DlgVolume(HWND parent, rdb::VolumeConfig& cfg, bool isNew, bool mounted);
 bool DlgSettings(HWND parent);   // true = Sprache oder Darstellung geaendert

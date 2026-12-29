@@ -8,6 +8,7 @@
 #include <cwctype>
 #include <memory>
 #include <algorithm>
+#include <tuple>
 
 using namespace rdb;
 
@@ -123,6 +124,11 @@ int RunElevated(HWND parent, const std::wstring& exe, const std::wstring& args)
         if (w == WAIT_OBJECT_0) break;
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) {   // RamDiskBox wird inzwischen beendet: fuer die aeusseren Schleifen erneuern
+                CloseHandle(sei.hProcess);
+                PostQuitMessage((int)m.wParam);
+                return -1;
+            }
             if (m.message == WM_KEYDOWN || m.message == WM_LBUTTONDOWN || m.message == WM_RBUTTONDOWN) continue;
             TranslateMessage(&m);
             DispatchMessageW(&m);
@@ -217,9 +223,9 @@ static bool Checked(HWND dlg, int id) { return IsDlgButtonChecked(dlg, id) == BS
 static void Check(HWND dlg, int id, bool on) { CheckDlgButton(dlg, id, on ? BST_CHECKED : BST_UNCHECKED); }
 static std::wstring GetText(HWND dlg, int id)
 {
-    wchar_t buf[2048];
-    GetDlgItemTextW(dlg, id, buf, 2048);
-    return buf;
+    std::vector<wchar_t> buf(GetWindowTextLengthW(GetDlgItem(dlg, id)) + 1);
+    GetDlgItemTextW(dlg, id, buf.data(), (int)buf.size());
+    return buf.data();
 }
 
 static bool PickFolder(HWND owner, std::wstring& path)
@@ -340,19 +346,9 @@ static INT_PTR CALLBACK VolProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         HWND unit = GetDlgItem(dlg, IDC_UNIT);
         SendMessageW(unit, CB_ADDSTRING, 0, (LPARAM)L"MB");
         SendMessageW(unit, CB_ADDSTRING, 0, (LPARAM)L"GB");
-        const unsigned long long GB = 1ull << 30, MB = 1ull << 20;
-        if (c.size >= GB && c.size % (GB / 4) == 0) {
-            double g = (double)c.size / GB;
-            wchar_t b[32];
-            swprintf_s(b, (c.size % GB == 0) ? L"%.0f" : L"%.2f", g);
-            std::wstring s = b;
-            for (auto& ch : s) if (ch == L'.') ch = L',';
-            SetText(dlg, IDC_VSIZE, s);
-            SendMessageW(unit, CB_SETCURSEL, 1, 0);
-        } else {
-            SetText(dlg, IDC_VSIZE, std::to_wstring(c.size / MB));
-            SendMessageW(unit, CB_SETCURSEL, 0, 0);
-        }
+        bool gb = false;
+        SetText(dlg, IDC_VSIZE, SizeInput(c.size, gb));   // auch Bruchteile, damit OK die Groesse nicht veraendert
+        SendMessageW(unit, CB_SETCURSEL, gb ? 1 : 0, 0);
         SetText(dlg, IDC_LABEL, c.label);
         SendDlgItemMessageW(dlg, IDC_LABEL, EM_LIMITTEXT, 32, 0);
         SetText(dlg, IDC_FOLDERS, c.folders);
@@ -419,7 +415,7 @@ static INT_PTR CALLBACK VolProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             std::wstring st = GetText(dlg, IDC_VSIZE);
             bool gb = SendDlgItemMessageW(dlg, IDC_UNIT, CB_GETCURSEL, 0, 0) == 1;
             if (!ParseSize(st + (gb ? L" GB" : L" MB"), size) && !ParseSize(st, size)) size = 0;
-            if (!c.letter || size < 16ull * 1024 * 1024) { MsgBox(dlg, T(S_SIZE_INVALID), MB_ICONWARNING); return TRUE; }
+            if (!c.letter || size < kMinVolumeSize) { MsgBox(dlg, T(S_SIZE_INVALID), MB_ICONWARNING); return TRUE; }
             MEMORYSTATUSEX ms{ sizeof ms };
             GlobalMemoryStatusEx(&ms);
             if (size > ms.ullTotalPhys && size != ctx->cfg->size &&
@@ -454,7 +450,13 @@ static INT_PTR CALLBACK VolProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             c.loadImage = Checked(dlg, IDC_LOADIMG);
             c.saveImage = Checked(dlg, IDC_SAVEIMG);
             c.compressImage = Checked(dlg, IDC_COMPRESS);
-            c.autoSaveMin = (unsigned)ToU64(GetText(dlg, IDC_AUTOSAVE));
+            const std::wstring as = Trim(GetText(dlg, IDC_AUTOSAVE));
+            unsigned long long minutes = 0;
+            if (!as.empty() && !ParseCount(as, kMaxAutoSaveMin, minutes)) {
+                MsgBox(dlg, Fmt(T(S_AUTOSAVE_INVALID), kMaxAutoSaveMin), MB_ICONWARNING);
+                return TRUE;
+            }
+            c.autoSaveMin = (unsigned)minutes;
             c.autoMount = Checked(dlg, IDC_AUTOMOUNT);
             c.reportNtfs = Checked(dlg, IDC_NTFS);
             c.useCache = Checked(dlg, IDC_CACHE);
@@ -498,14 +500,6 @@ static void UpdateModeText(HWND dlg)
     EnableWindow(GetDlgItem(dlg, IDC_UNINSTALL), installed && !MachineInstall());
     EnableWindow(GetDlgItem(dlg, IDC_ALLOWUSER), mode == L"service");
     Check(dlg, IDC_ALLOWUSER, g_last.Get(L"allowuser", L"1") == L"1");
-}
-
-static void RefreshLast()
-{
-    Message req, resp;
-    req.cmd = L"LIST";
-    g_online = PipeCall(req, resp, nullptr, 2000);
-    g_last = g_online ? resp : Message();
 }
 
 static INT_PTR CALLBACK SetProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
@@ -552,14 +546,27 @@ static INT_PTR CALLBACK SetProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             if (MsgBox(dlg, T(S_SD_INSTALL_Q), MB_ICONQUESTION | MB_YESNO) != IDYES) return TRUE;
             int code = RunElevated(dlg, ExePath(kSvcExe), L"install");
             if (code == 0) MsgBox(dlg, T(S_SD_INSTALL_OK), MB_ICONINFORMATION);
-            else if (code != -1) MsgBox(dlg, Fmt(T(S_SD_INSTALL_FAIL), code), MB_ICONERROR);
-            RefreshLast();
+            else if (code != -1) {
+                EnsureHost(true, nullptr);   // die portable Instanz kann schon beendet sein
+                MsgBox(dlg, Fmt(T(S_SD_INSTALL_FAIL), code), MB_ICONERROR);
+            }
+            QueryList();
             UpdateModeText(dlg);
             return TRUE;
         }
         case IDC_UNINSTALL: {
             if (MsgBox(dlg, T(S_SD_UNINSTALL_Q), MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES) return TRUE;
             int code = RunElevated(dlg, ExePath(kSvcExe), L"uninstall");
+            if (code == 7) {   // ein Inhalt ginge verloren: Gruende nennen und fragen
+                QueryList();
+                std::wstring why;
+                for (auto& [name, kv] : g_last.sections) {
+                    auto it = kv.find(L"lasterror");
+                    if (!name.empty() && it != kv.end() && !it->second.empty()) why += L"\n" + name + L": " + it->second;
+                }
+                if (MsgBox(dlg, Fmt(T(S_SD_UNINSTALL_UNSAVED), why.c_str()), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES) code = -1;
+                else code = RunElevated(dlg, ExePath(kSvcExe), L"uninstall discard");
+            }
             if (code == 0) {
                 std::wstring err;
                 EnsureHost(true, &err);
@@ -567,7 +574,7 @@ static INT_PTR CALLBACK SetProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             } else if (code != -1) {
                 MsgBox(dlg, Fmt(T(S_SD_INSTALL_FAIL), code), MB_ICONERROR);
             }
-            RefreshLast();
+            QueryList();
             UpdateModeText(dlg);
             return TRUE;
         }
@@ -626,23 +633,165 @@ static void BroadcastEnvironment()
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 3000, &r);
 }
 
-static bool SetUserEnv(const wchar_t* name, const std::wstring& value)
+// Wert unter HKCU\Environment; type 0 = nicht vorhanden, sonst REG_SZ oder REG_EXPAND_SZ
+struct EnvVal {
+    DWORD type = 0;
+    std::wstring text;
+};
+
+static LSTATUS ReadUserEnv(const wchar_t* name, EnvVal& v)
 {
+    v = {};
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return false;
-    LSTATUS s = RegSetValueExW(k, name, 0, REG_EXPAND_SZ, (const BYTE*)value.c_str(), (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+    LSTATUS s = RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_QUERY_VALUE, &k);
+    if (s != ERROR_SUCCESS) return s;
+    DWORD type = 0, size = 0;
+    std::vector<wchar_t> buf;
+    do {
+        s = RegQueryValueExW(k, name, nullptr, &type, nullptr, &size);
+        if (s != ERROR_SUCCESS) break;
+        buf.assign(size / sizeof(wchar_t) + 2, L'\0');   // mit Platz fuer das Ende, das in der Registry fehlen darf
+        size = (DWORD)((buf.size() - 1) * sizeof(wchar_t));
+        s = RegQueryValueExW(k, name, nullptr, &type, (BYTE*)buf.data(), &size);
+    } while (s == ERROR_MORE_DATA);
     RegCloseKey(k);
-    return s == ERROR_SUCCESS;
+    if (s == ERROR_FILE_NOT_FOUND) return ERROR_SUCCESS;
+    if (s != ERROR_SUCCESS) return s;
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return ERROR_INVALID_DATATYPE;
+    v.type = type;
+    v.text = buf.data();
+    return ERROR_SUCCESS;
 }
 
-static std::wstring GetUserEnv(const wchar_t* name)
+static LSTATUS WriteUserEnv(const wchar_t* name, const EnvVal& v)
 {
-    wchar_t buf[2048];
-    DWORD sz = sizeof buf;
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Environment", name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
-            nullptr, buf, &sz) == ERROR_SUCCESS)
-        return buf;
-    return L"";
+    HKEY k;
+    LSTATUS s = RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_SET_VALUE, &k);
+    if (s != ERROR_SUCCESS) return s;
+    if (v.type) s = RegSetValueExW(k, name, 0, v.type, (const BYTE*)v.text.c_str(), (DWORD)((v.text.size() + 1) * sizeof(wchar_t)));
+    else if ((s = RegDeleteValueW(k, name)) == ERROR_FILE_NOT_FOUND) s = ERROR_SUCCESS;
+    RegCloseKey(k);
+    return s;
+}
+
+// Werte vor der ersten Umleitung, in der INI unter [Temp]. TypeTEMP/TypeTMP zeigen, dass die Sicherung gilt
+// (0 = es gab den Wert nicht). Bis 1.7.4 gab es nur BackupTEMP/BackupTMP; leer hiess dort auch "keine Sicherung".
+struct TempBackup {
+    bool have = false;
+    EnvVal temp, tmp;
+    std::wstring target;   // dorthin leitet RamDiskBox um; leer = Sicherung aus einer aelteren Version
+};
+
+static const wchar_t kTempSec[] = L"Temp";
+static const EnvVal kWindowsTemp{ REG_EXPAND_SZ, L"%USERPROFILE%\\AppData\\Local\\Temp" };   // Vorgabe von Windows
+
+static TempBackup LoadTempBackup()
+{
+    Ini& ini = GuiIni();
+    TempBackup b;
+    b.temp.text = ini.Get(kTempSec, L"BackupTEMP", L"");
+    b.tmp.text = ini.Get(kTempSec, L"BackupTMP", L"");
+    b.target = ini.Get(kTempSec, L"Target", L"");
+    const std::wstring t1 = ini.Get(kTempSec, L"TypeTEMP", L""), t2 = ini.Get(kTempSec, L"TypeTMP", L"");
+    if (!t1.empty() && !t2.empty()) {
+        b.have = true;
+        b.temp.type = (DWORD)ToU64(t1);
+        b.tmp.type = (DWORD)ToU64(t2);
+    } else if (!b.temp.text.empty()) {
+        b.have = true;
+        b.temp.type = REG_EXPAND_SZ;
+        if (b.tmp.text.empty()) b.tmp = b.temp;
+        else b.tmp.type = REG_EXPAND_SZ;
+    }
+    return b;
+}
+
+static bool SaveTempBackup(const TempBackup& b)
+{
+    std::vector<Ini::Change> ch = { { kTempSec, L"", L"", true } };
+    if (b.have) ch = { { kTempSec, L"BackupTEMP", b.temp.text }, { kTempSec, L"BackupTMP", b.tmp.text },
+                       { kTempSec, L"TypeTEMP", U64(b.temp.type) }, { kTempSec, L"TypeTMP", U64(b.tmp.type) },
+                       { kTempSec, L"Target", b.target } };
+    return GuiIni().Apply(ch);
+}
+
+static bool OnRamDrive(const EnvVal& v)
+{
+    return v.type && v.text.size() >= 2 && v.text[1] == L':' && FindVolume(v.text[0]);
+}
+
+// Liegt der Pfad auf einem Laufwerk, das es gerade nicht gibt?
+static bool OnMissingDrive(const EnvVal& v)
+{
+    if (!v.type || v.text.size() < 2 || v.text[1] != L':') return false;
+    const wchar_t root[] = { v.text[0], L':', L'\\', 0 };
+    return GetDriveTypeW(root) == DRIVE_NO_ROOT_DIR;
+}
+
+// Zeigt dieser Wert noch auf die Umleitung? Was der Benutzer inzwischen selbst eingestellt hat, bleibt unberuehrt.
+// Eine Sicherung bis 1.7.4 nennt kein Ziel; das RAM-Laufwerk kann inzwischen ausgehaengt oder entfernt sein.
+static bool StillRedirected(const EnvVal& now, const TempBackup& b)
+{
+    if (!b.target.empty()) return now.type && _wcsicmp(now.text.c_str(), b.target.c_str()) == 0;
+    return OnRamDrive(now) || (b.have && (!g_online || OnMissingDrive(now)));
+}
+
+static bool TempRedirected()
+{
+    const TempBackup b = LoadTempBackup();
+    EnvVal t, m;
+    return (ReadUserEnv(L"TEMP", t) == ERROR_SUCCESS && (StillRedirected(t, b) || OnRamDrive(t))) ||
+           (ReadUserEnv(L"TMP", m) == ERROR_SUCCESS && (StillRedirected(m, b) || OnRamDrive(m)));
+}
+
+int ActiveRedirects()
+{
+    QueryList();
+    return (TempRedirected() ? 1 : 0) | (CacheRedirected() ? 2 : 0);
+}
+
+// Beide Variablen auf path stellen, vorher die bisherigen Werte merken. Bei einem Fehler ist alles wie vorher.
+static LSTATUS RedirectTemp(const std::wstring& path)
+{
+    EnvVal t, m;
+    LSTATUS s = ReadUserEnv(L"TEMP", t);
+    if (s == ERROR_SUCCESS) s = ReadUserEnv(L"TMP", m);
+    if (s != ERROR_SUCCESS) return s;
+    const TempBackup old = LoadTempBackup();
+    TempBackup b = old;
+    auto remember = [&](EnvVal& back, const EnvVal& now) {
+        if (old.have && StillRedirected(now, old)) return;            // schon umgeleitet: der fruehere Wert gilt weiter
+        back = !old.have && OnRamDrive(now) ? kWindowsTemp : now;     // umgeleitet ohne Sicherung (Fehler bis 1.7.4)
+    };
+    remember(b.temp, t);
+    remember(b.tmp, m);
+    b.have = true;
+    b.target = path;
+    if (!SaveTempBackup(b)) return GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+    const EnvVal v{ REG_EXPAND_SZ, path };
+    s = WriteUserEnv(L"TEMP", v);
+    if (s == ERROR_SUCCESS && (s = WriteUserEnv(L"TMP", v)) != ERROR_SUCCESS && WriteUserEnv(L"TEMP", t) != ERROR_SUCCESS)
+        return s;   // TEMP bleibt umgeleitet: Sicherung behalten, damit "Zuruecksetzen" moeglich ist
+    if (s != ERROR_SUCCESS) SaveTempBackup(old);
+    return s;
+}
+
+// Fruehere Werte wiederherstellen; now = danach gueltige Werte. Die Sicherung verschwindet erst, wenn beide stimmen.
+static LSTATUS RestoreTemp(EnvVal& nowTemp, EnvVal& nowTmp, DWORD& backupErr)
+{
+    TempBackup b = LoadTempBackup();
+    if (!b.have) { b.temp = kWindowsTemp; b.tmp = kWindowsTemp; }
+    backupErr = 0;
+    for (auto& [name, back, now] : { std::tuple<const wchar_t*, const EnvVal&, EnvVal&>{ L"TEMP", b.temp, nowTemp }, { L"TMP", b.tmp, nowTmp } }) {
+        LSTATUS s = ReadUserEnv(name, now);
+        if (s == ERROR_SUCCESS && StillRedirected(now, b)) {
+            s = WriteUserEnv(name, back);
+            if (s == ERROR_SUCCESS) now = back;
+        }
+        if (s != ERROR_SUCCESS) return s;
+    }
+    if (!SaveTempBackup({})) backupErr = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+    return ERROR_SUCCESS;
 }
 
 static bool CreateDirs(const std::wstring& path)
@@ -681,7 +830,7 @@ static INT_PTR CALLBACK TempProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             EnableWindow(GetDlgItem(dlg, IDOK), FALSE);
             SetText(dlg, IDC_TEMP_CURRENT, Fmt(T(S_TD_CURRENT), CurrentTempDir().c_str()) + L"\n" + T(S_TD_NODRIVE));
         }
-        EnableWindow(GetDlgItem(dlg, IDC_TEMP_RESET), !GuiIni().Get(L"Temp", L"BackupTEMP", L"").empty());
+        EnableWindow(GetDlgItem(dlg, IDC_TEMP_RESET), LoadTempBackup().have || TempRedirected());
         return TRUE;
     }
     case WM_COMMAND:
@@ -696,46 +845,42 @@ static INT_PTR CALLBACK TempProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             if (folder.empty()) folder = L"Temp";
             std::wstring path = std::wstring(1, l) + L":\\" + folder;
             if (!CreateDirs(path)) { MsgBox(dlg, Win32Message(GetLastError()), MB_ICONERROR); return TRUE; }
-            Ini& ini = GuiIni();
-            if (ini.Get(L"Temp", L"BackupTEMP", L"").empty()) {
-                ini.Set(L"Temp", L"BackupTEMP", GetUserEnv(L"TEMP"));
-                ini.Set(L"Temp", L"BackupTMP", GetUserEnv(L"TMP"));
-            }
-            SetUserEnv(L"TEMP", path);
-            SetUserEnv(L"TMP", path);
+            if (LSTATUS e = RedirectTemp(path)) { MsgBox(dlg, Fmt(T(S_TD_FAILED), Win32Message(e).c_str()), MB_ICONERROR); return TRUE; }
             BroadcastEnvironment();
             // Ordner beim Einhaengen automatisch anlegen lassen
-            if (const KV* kv = FindVolume(l)) {
+            std::wstring listErr;
+            QueryList();   // die Ordnerliste von jetzt, nicht die der letzten Abfrage
+            const KV* kv = FindVolume(l);
+            if (!kv) listErr = T(g_online ? S_CD_NO_DRIVE : S_SVC_NONE);
+            else {
                 VolumeConfig c;
-                std::wstring err;
-                if (VolumeConfig::FromKV(*kv, c, err)) {
+                if (VolumeConfig::FromKV(*kv, c, listErr)) {
                     bool have = false;
-                    for (auto& f : Split(c.folders, L';')) if (_wcsicmp(f.c_str(), folder.c_str()) == 0) have = true;
+                    for (auto& f : Split(c.folders, L';')) if (_wcsicmp(Trim(f).c_str(), folder.c_str()) == 0) have = true;
                     if (!have) {
                         c.folders = c.folders.empty() ? folder : c.folders + L";" + folder;
                         Message req, resp;
                         req.cmd = L"UPDATE";
                         req.args = c.ToKV();
-                        PipeCall(req, resp, nullptr);
+                        PipeCall(req, resp, &listErr, 30000);
                     }
                 }
             }
-            MsgBox(dlg, Fmt(T(S_TD_DONE), path.c_str()), MB_ICONINFORMATION);
+            std::wstring done = Fmt(T(S_TD_DONE), path.c_str());
+            if (!listErr.empty()) done += L"\n\n" + Fmt(T(S_TD_FOLDERS_FAIL), listErr.c_str());
+            MsgBox(dlg, done, listErr.empty() ? MB_ICONINFORMATION : MB_ICONWARNING);
             EndDialog(dlg, IDOK);
             return TRUE;
         }
         case IDC_TEMP_RESET: {
-            Ini& ini = GuiIni();
-            std::wstring t = ini.Get(L"Temp", L"BackupTEMP", L"");
-            std::wstring m = ini.Get(L"Temp", L"BackupTMP", L"");
-            if (t.empty()) t = L"%USERPROFILE%\\AppData\\Local\\Temp";
-            if (m.empty()) m = t;
-            SetUserEnv(L"TEMP", t);
-            SetUserEnv(L"TMP", m);
-            BroadcastEnvironment();
-            ini.Set(L"Temp", L"BackupTEMP", L"");
-            ini.Set(L"Temp", L"BackupTMP", L"");
-            MsgBox(dlg, Fmt(T(S_TD_RESET_DONE), t.c_str()), MB_ICONINFORMATION);
+            EnvVal t, m;
+            DWORD left = 0;
+            LSTATUS e = RestoreTemp(t, m, left);
+            BroadcastEnvironment();   // auch nach einem Fehler: eine der beiden kann schon zurueckgesetzt sein
+            if (e) { MsgBox(dlg, Fmt(T(S_TD_FAILED), Win32Message(e).c_str()), MB_ICONERROR); return TRUE; }
+            std::wstring done = Fmt(T(S_TD_RESET_DONE), t.type ? t.text.c_str() : T(S_TD_UNSET), m.type ? m.text.c_str() : T(S_TD_UNSET));
+            if (left) done += L"\n\n" + Fmt(T(S_TD_BACKUP_LEFT), Win32Message(left).c_str());
+            MsgBox(dlg, done, left ? MB_ICONWARNING : MB_ICONINFORMATION);
             EndDialog(dlg, IDOK);
             return TRUE;
         }

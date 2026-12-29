@@ -1,23 +1,17 @@
 # Netzwerkfreigaben merken und wiederherstellen (seit 1.7.2). Braucht Administratorrechte, weil Freigaben nur
-# im Dienstmodus funktionieren: richtet einen eigenen Test-Dienst "RamDiskBoxTest" (build\bin, RDB_INSTANCE=dev)
-# ein, nutzt nur Y: und die Freigabenamen RDBTEST/RDBSUB und raeumt am Ende alles wieder ab.
+# im Dienstmodus funktionieren: richtet einen eigenen Test-Dienst "RamDiskBoxTest" (eigener Ordner, eigene
+# Instanz) ein, nutzt nur Y: und die Freigabenamen RDBTEST/RDBSUB und raeumt am Ende alles wieder ab.
+# Aendert dabei Dienste, Freigaben und Registry: nur in einer entbehrlichen Windows-Testumgebung (VM) starten.
 # Prueft: Merken, Wiederherstellen nach Neustart (Freigaben fehlen, Laufwerk leer) mit gleichen Einstellungen,
 # fehlender Unterordner wird angelegt, entfernte Freigabe wird vergessen, Laufwerk entfernen vergisst alles.
-# Aufruf (als Administrator): tests\sharerestore.ps1 [-Out Protokolldatei]
-param([string]$Out = '')
+# Aufruf (als Administrator): tests\sharerestore.ps1 -SystemAendern [-Out Protokolldatei]
+param([string]$Out = '', [switch]$SystemAendern)
+. "$PSScriptRoot\testenv.ps1"
 $ErrorActionPreference = 'Continue'
-$root = Join-Path $PSScriptRoot '..\build\bin' | Resolve-Path | Select-Object -ExpandProperty Path
-$svcExe = Join-Path $root 'RamDiskBoxSvc.exe'
-$ctl = Join-Path $root 'rdbctl.exe'
-$ini = Join-Path $root 'RamDiskBox.ini'
-$svcLog = Join-Path $root 'RamDiskBox.log'
 $name = 'RamDiskBoxTest'
-$env:RDB_INSTANCE = 'dev'
-$env:RDB_LANG = 'de'
 $lines = New-Object System.Collections.Generic.List[string]
-$script:errors = 0
 function L($s) { $lines.Add($s); Write-Host $s }
-function Check($ok, $what) { if ($ok) { L "OK    $what" } else { L "FEHLER $what"; $script:errors++ } }
+function Check($ok, $what) { if ($ok) { L "OK    $what" } else { L "FEHLER $what"; $script:fails++ } }
 function Desc($n) { $s = Get-SmbShare -Name $n -ErrorAction SilentlyContinue; if ($s) { "$($s.Path)|$($s.Description)|$($s.FolderEnumerationMode)|$($s.CachingMode)|$($s.SecurityDescriptor)" } else { '' } }
 function IniKeys() {
     $in = $false; $keys = @()
@@ -29,19 +23,20 @@ function IniKeys() {
 }
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $SystemAendern) { throw 'Aendert Dienste, Freigaben und Registry. Nur in einer Testumgebung und mit -SystemAendern starten.' }
 if (-not $admin) { throw 'Bitte als Administrator starten.' }
 if (Test-Path Y:\) { throw 'Y: belegt' }
 if (Get-SmbShare -Name RDBTEST, RDBSUB -ErrorAction SilentlyContinue) { throw 'Testfreigaben gibt es schon' }
 if (Get-Service $name -ErrorAction SilentlyContinue) { throw "Dienst $name gibt es schon" }
-if ((Get-Process RamDiskBoxSvc -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $svcExe })) { throw 'Testinstanz laeuft noch (rdbctl quit mit RDB_INSTANCE=dev)' }
+New-TestEnv 'sharerestore' @('Y')
+$svcExe = "$Bin\RamDiskBoxSvc.exe"; $ctl = $Ctl; $ini = "$Bin\RamDiskBox.ini"; $svcLog = "$Bin\RamDiskBox.log"
 
 $everyone = (New-Object Security.Principal.SecurityIdentifier 'S-1-1-0').Translate([Security.Principal.NTAccount]).Value
 $users = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value
 $admins = (New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544').Translate([Security.Principal.NTAccount]).Value
 try {
-    foreach ($f in $ini, $svcLog) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f } }
     sc.exe create $name binPath= "`"$svcExe`" service" start= demand DisplayName= 'RamDiskBox Test' | Out-Null
-    New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment -PropertyType MultiString -Value @('RDB_INSTANCE=dev') -Force | Out-Null
+    New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment -PropertyType MultiString -Value @("RDB_INSTANCE=$env:RDB_INSTANCE") -Force | Out-Null
     Start-Service $name; Start-Sleep 2
     & $ctl create Y 64M label=ShareTest nosave noload | Out-Null
     Start-Sleep 1
@@ -79,7 +74,7 @@ try {
     & $ctl delete Y force discard | Out-Null
     Start-Sleep 1
     Check ((IniKeys).Count -eq 0) 'Laufwerk entfernen vergisst seine Freigaben'
-} finally {
+} catch { Write-TestAbort $_ | ForEach-Object { L $_ } } finally {
     foreach ($n in 'RDBTEST', 'RDBSUB') {
         net share $n /delete /y 2>&1 | Out-Null
         Remove-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares' -Name $n -ErrorAction SilentlyContinue
@@ -91,6 +86,8 @@ try {
     L "Aufgeraeumt: Y: da=$(Test-Path Y:\), Testfreigaben=$((Get-SmbShare -Name RDBTEST, RDBSUB -ErrorAction SilentlyContinue | Measure-Object).Count), Dienst=$([bool](Get-Service $name -ErrorAction SilentlyContinue))"
     L '--- Dienst-Protokoll'
     Get-Content -LiteralPath $svcLog -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { L "  $_" }
-    L "Fehler gesamt: $script:errors"
+    L "Fehler gesamt: $script:fails"
     if ($Out) { $lines | Set-Content -LiteralPath $Out -Encoding UTF8 }
+    Remove-TestEnv
 }
+exit (Get-TestExit)

@@ -1,5 +1,71 @@
 # Änderungen / Changelog
 
+## 1.7.5 (Build 21)
+
+**Datensicherheit**
+
+- **Falsche Daten bei mehreren komprimierten Laufwerken behoben:** Waren auf zwei oder mehr RAM-Laufwerken Daten komprimiert, konnte beim Lesen oder Speichern der Inhalt eines anderen Laufwerks geliefert werden und so auch in ein Image gelangen. Dasselbe war nach dem Aushängen und Wiedereinhängen möglich. **Wer mehrere Laufwerke mit Komprimierung und Image nutzt, sollte wichtige Dateien darauf prüfen.**
+- **Ein Image geht nicht mehr verloren, nur weil es gerade nicht geladen werden kann:** Ist die Datei gesperrt oder ihr Speicherort nicht erreichbar, das Laufwerk zu klein, der Arbeitsspeicher knapp oder stammt das Image von einer neueren Version, wird das Laufwerk nicht eingehängt und das Image bleibt unverändert. Nur ein nachweislich beschädigtes Image wird wie bisher beiseitegelegt.
+- **Inhalte werden nicht mehr still verworfen:** Kann das Image beim Aushängen, Entfernen oder Beenden nicht gespeichert werden, bleibt das Laufwerk eingehängt, auch bei „trotz offener Dateien“. RamDiskBox fragt dann getrennt und für jedes Laufwerk einzeln, ob der Inhalt wirklich verworfen werden soll. Beim Herunterfahren hält ein Laufwerk, das sich nicht speichern lässt, die anderen nicht mehr auf. Danach steht ein Hinweis am Laufwerk. Auch sonst bleibt ein fehlgeschlagenes Speichern dort sichtbar, bis es wieder gelingt.
+- **Zwei Laufwerke können nicht mehr in dasselbe Image speichern**, auch nicht nach dem Ändern des Laufwerksbuchstabens.
+- **Volles Laufwerk:** Passt eine Datei beim Überschreiben nicht mehr, bleibt die alte Fassung erhalten.
+- **Wenig Arbeitsspeicher:** Lesen, Schreiben, Speichern und Laden melden einen Fehler, statt Nullen zu liefern oder eine halbe Datei zu hinterlassen.
+- **Cache verlagern:** RamDiskBox benutzt nur Ordner, die es selbst neu angelegt hat, und entfernt beim Wiederherstellen nur diese. Ordner aus älteren Versionen, für die es keinen Nachweis gibt, bleiben mit einem Hinweis stehen.
+- **Setup löscht nur noch eigene Dateien.** Bisher traf das Aufräumen jede Datei im Programmordner, deren Name `.old-` enthielt. Wählt man einen Ordner mit fremden Dateien, legt das Setup darin einen eigenen Unterordner an. Lässt sich vor einer Aktualisierung ein Laufwerk nicht sichern, fragt das Setup nach. Eine stille Installation bricht dann ab, ohne etwas zu ändern.
+
+**Weitere Korrekturen**
+
+- **„Normal“ entfernt Attribute:** „Schreibgeschützt“ und „Versteckt“ blieben auf dem RAM-Laufwerk stehen, wenn ein Programm die Attribute auf „Normal“ setzte.
+- **TEMP und TMP** werden einzeln gesichert, samt Werttyp, und genau so wiederhergestellt. Scheitert ein Schritt, bleibt alles wie vorher und die Meldung nennt den Grund. Die Deinstallation weist darauf hin, wenn TEMP oder ein Programm-Cache noch auf ein RAM-Laufwerk zeigt.
+- **Einstellungen:** Sehr lange Ordnerlisten und Freigabedaten werden vollständig gelesen, auch im Dialog. Lässt sich die Konfiguration nicht schreiben, gibt es eine Fehlermeldung, und nichts wird halb übernommen. „Benutzer ohne Administratorrechte dürfen RAM-Laufwerke steuern“ wirkt sofort, nicht erst nach einem Neustart des Dienstes.
+- **Setup und Aktualisierung:** Das Setup läuft auch durch, wenn TEMP auf dem RAM-Laufwerk liegt. Bisher brach es dann ab, und der Dienst blieb beendet. Scheitert eine Aktualisierung, laufen Dienst und Oberfläche danach wieder. Bricht eine stille Deinstallation ab, ist das jetzt am Exitcode zu erkennen.
+- **Gleichzeitige Aufträge** auf denselben Buchstaben oder dasselbe Image kommen sich nicht mehr in die Quere.
+- **Die Oberfläche friert nicht mehr ein**, wenn der Dienst gerade nicht antwortet. Ein hängendes Programm an der Schnittstelle blockiert weder andere noch das Beenden.
+- **Dienst einrichten und entfernen:** Erfolg wird erst gemeldet, wenn der Dienst wirklich läuft oder beendet ist, auch bei Images, die lange laden. Beim Entfernen von Hand bricht `RamDiskBoxSvc.exe uninstall` ab, wenn dabei Inhalte verloren gingen; `uninstall discard` entfernt trotzdem.
+- **Bezeichnung:** Eine Änderung in RamDiskBox ist sofort im Explorer sichtbar und umgekehrt.
+- **Offene Dateien:** Das Aushängen meldet keine offenen Dateien mehr, wenn Zugriffe nur abgewiesen wurden, weil eine Datei gerade benutzt wurde. „offen“ in `rdbctl list` zählt jetzt nur Dateien, die ein Programm wirklich geöffnet hat, und nicht mehr solche, die Windows noch im Zwischenspeicher hält.
+- **Größen und Intervalle:** Ungültige Angaben wie `nan`, `1e9999`, `-1` oder `30min` werden abgelehnt. Krumme Größen wie 16,5 MB bleiben beim Bearbeiten genau erhalten.
+- **Liste:** Der Dialog „Cache verlagern“ zeigt auch im hellen Design saubere Spaltenlinien, und die ausgewählte Zeile hat dort auch rechts einen Rand. Bei knappem Speicher bleibt die Liste nicht mehr leer.
+- **Spalten ziehen:** War das Fenster zu schmal für alle Spalten, verkleinerte schon ein Klick auf die Spaltengrenze die Spalte, und eine breiter gezogene Spalte konnte schmaler werden. Beides ist behoben. Ein Doppelklick auf die Grenze setzt die Spalte zurück.
+- **Kontrastdesigns:** Liste und ausgewählte Zeile benutzen die Systemfarben, und die Symbole heben sich vom Hintergrund ab. Bisher blieb die Liste weiß, und die Belegung war nicht zu lesen.
+- **Menü im Infobereich:** Ein Eintrag tut genau das, was er anzeigt, auch wenn sich das Laufwerk inzwischen geändert hat.
+- **Warnungen:** Nach einem gelungenen automatischen Speichern verschwindet dessen frühere Fehlermeldung, andere Hinweise bleiben stehen.
+- **Netzwerkfreigaben:** Schlägt eine Abfrage fehl, bleiben die gemerkten Einstellungen erhalten. Eine noch nicht wiederhergestellte Freigabe steht als „Freigabe steht noch aus“ in der Statuszeile.
+- **Kommandozeile:** neu sind `rdbctl quit discard` (ohne Speichern beenden) und `rdbctl update U letter=V` (Buchstabe eines ausgehängten Laufwerks ändern; Einstellungen und Image wandern mit).
+
+**English**
+
+*Data safety*
+
+- **Wrong data with several compressed drives fixed:** if data was compressed on two or more RAM drives, reading or saving could return the contents of another drive, which could then also end up in an image. The same was possible after unmounting and mounting again. **If you use several drives with compression and an image, please check important files on them.**
+- **An image is no longer lost just because it cannot be loaded right now:** if the file is locked or its location cannot be reached, the drive is too small, memory is short or the image comes from a newer version, the drive is not mounted and the image stays unchanged. Only an image that is proven to be damaged is set aside as before.
+- **Contents are no longer discarded silently:** if the image cannot be saved while unmounting, removing or quitting, the drive stays mounted, even when unmounting despite open files. RamDiskBox then asks separately, drive by drive, whether the contents should really be discarded. During shutdown, a drive that cannot be saved no longer holds up the others, and it shows a note afterwards. Any other failed save also stays visible on the drive until saving works again.
+- **Two drives can no longer save to the same image**, not even after changing the drive letter.
+- **Full drive:** if a file no longer fits while being overwritten, the old version is kept.
+- **Low memory:** reading, writing, saving and loading report an error instead of returning zeros or leaving half a file behind.
+- **Relocate caches:** RamDiskBox only uses folders it has newly created itself, and removes only those when restoring. Folders from older versions without a record are kept and mentioned in a note.
+- **Setup only deletes its own files.** Until now the cleanup hit every file in the program folder whose name contained `.old-`. If you choose a folder with files of other programs, Setup creates its own subfolder in it. If a drive cannot be saved before an update, Setup asks. A silent installation then stops without changing anything.
+
+*Other fixes*
+
+- **"Normal" clears attributes:** "Read-only" and "Hidden" stayed set on the RAM drive when a program set the attributes to "Normal".
+- **TEMP and TMP** are backed up individually, including the value type, and restored exactly. If a step fails, everything stays as it was and the message names the reason. Uninstalling points out when TEMP or a program cache still points to a RAM drive.
+- **Settings:** very long folder lists and share data are read completely, in the dialog too. If the configuration cannot be written, there is an error message and nothing is applied halfway. "Users without administrator rights may control RAM drives" takes effect immediately, not only after restarting the service.
+- **Setup and updates:** Setup also completes when TEMP is on the RAM drive. Until now it stopped in that case and left the service stopped. If an update fails, the service and the window are running again afterwards. If a silent uninstallation stops, its exit code now shows it.
+- **Simultaneous jobs** for the same letter or the same image no longer get in each other's way.
+- **The window no longer freezes** when the service does not respond. A hanging program on the interface blocks neither others nor quitting.
+- **Installing and removing the service:** success is only reported once the service is really running or stopped, including images that take long to load. When removed manually, `RamDiskBoxSvc.exe uninstall` stops if contents would be lost; `uninstall discard` removes it anyway.
+- **Label:** a change in RamDiskBox is visible in Explorer immediately and vice versa.
+- **Open files:** unmounting no longer reports open files when accesses were merely refused because a file was in use. "open" in `rdbctl list` now counts only files a program really has open, no longer those Windows still keeps in its cache.
+- **Sizes and intervals:** invalid values such as `nan`, `1e9999`, `-1` or `30min` are rejected. Uneven sizes such as 16.5 MB are kept exactly when editing.
+- **List:** the "Relocate caches" dialog now has clean column lines in the light theme too, and the selected row there also has a border on the right. The list no longer stays empty when memory is short.
+- **Dragging columns:** if the window was too narrow for all columns, a mere click on a column divider shrank the column, and a column dragged wider could end up narrower. Both are fixed. A double-click on the divider resets the column.
+- **Contrast themes:** the list and the selected row use the system colours, and the icons stand out from the background. Until now the list stayed white and the usage could not be read.
+- **Menu in the notification area:** an entry does exactly what it says, even if the drive has changed in the meantime.
+- **Warnings:** after a successful automatic save its earlier error message disappears, other notes stay.
+- **Network shares:** if a query fails, the remembered settings are kept. A share that has not been restored yet is shown as "share still pending" in the status bar.
+- **Command line:** new are `rdbctl quit discard` (quit without saving) and `rdbctl update U letter=V` (change the letter of an unmounted drive; settings and image move along).
+
 ## 1.7.4 (Build 20)
 
 - **Saubere Spaltenlinien in der Liste:** Windows zeichnet im modernen Listenstil eigene Spaltenlinien. Im dunklen Modus waren sie zwei Pixel breit (grau und bläulich), saßen ein Pixel neben den Trennern der Kopfzeile, und die letzte stand doppelt neben dem rechten Rahmen. Jetzt gibt es pro Spalte eine feine Linie genau unter dem Trenner der Kopfzeile, in Liste und Kopfzeile in derselben Farbe, und keine Linie mehr am rechten Rand. Der Rahmen einer ausgewählten Zeile ist links und rechts gleich. Das gilt auch für die Liste unter **Extras → Cache verlagern**.

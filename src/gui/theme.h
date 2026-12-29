@@ -16,10 +16,14 @@ ThemeMode ParseThemeMode(const std::wstring& s);   // "system" | "light" | "dark
 const wchar_t* ThemeModeName(ThemeMode m);
 
 void ThemeInit(ThemeMode m);      // einmal beim Start, vor dem ersten Fenster
-bool ThemeSetMode(ThemeMode m);   // true = Hell/Dunkel hat gewechselt
+bool ThemeSetMode(ThemeMode m);   // true = Darstellung hat gewechselt
 ThemeMode ThemeGetMode();
-bool ThemeUpdate();               // Windows-Einstellung neu lesen; true = Hell/Dunkel hat gewechselt
+bool ThemeUpdate();               // Windows-Einstellung neu lesen; true = Hell/Dunkel, Kontrastdesign oder Systemfarben gewechselt
 bool IsDark();
+bool IsContrast();                // Kontrastdesign von Windows aktiv: nur Systemfarben verwenden
+bool OnDarkGround();              // Fensterhintergrund ist dunkel (dunkles Design oder dunkles Kontrastdesign)
+// Schriftfarbe fuer selbst gezeichneten Text in einer Liste; bei (x, y) ist der Hintergrund der Zeile schon gezeichnet
+COLORREF ListTextColor(HDC dc, int x, int y);
 
 struct Palette {
     COLORREF bg, listBg, editBg, text, textDim, disabled, border, statusBg, menuHot, menuPressed, footerBg;

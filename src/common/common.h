@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <functional>
 #include <utility>
 
 namespace rdb {
@@ -27,7 +28,8 @@ inline constexpr wchar_t kGuiExe[] = L"RamDiskBox.exe";
 inline constexpr wchar_t kConfigFile[] = L"RamDiskBox.ini";      // gehoert dem Dienst
 inline constexpr wchar_t kGuiConfigFile[] = L"RamDiskBoxGui.ini"; // gehoert der Oberflaeche
 inline constexpr wchar_t kLogFile[] = L"RamDiskBox.log";
-inline constexpr DWORD kPipeBuffer = 256 * 1024;
+inline constexpr DWORD kPipeBuffer = 256 * 1024;              // Puffer der Pipe; laengere Nachrichten kommen in Teilen
+inline constexpr size_t kPipeMaxMessage = 16 * 1024 * 1024;
 
 // ---------------------------------------------------------------- Ablageorte
 // Portabel (Standard): alles neben der EXE. Installation fuer alle Benutzer (Setup legt die
@@ -81,9 +83,48 @@ struct Message {
     bool IsOk() const { return cmd == L"OK"; }
 };
 
-// Ruft den Dienst auf. false + err bei Verbindungsfehler oder ERR-Antwort.
+// Ueberlappte Zugriffe auf eine Pipe (geoeffnet mit FILE_FLAG_OVERLAPPED), je Objekt einer zur Zeit. Jede Methode
+// kehrt erst zurueck, wenn Windows den Zugriff abgeschlossen hat, auch nach einem Abbruch: Puffer und OVERLAPPED
+// bleiben so lange gueltig. false + GetLastError(): ERROR_TIMEOUT nach Ablauf der Frist, ERROR_OPERATION_ABORTED,
+// wenn cancel gesetzt wurde (graceMs = so lange darf der Zugriff dann noch dauern).
+class PipeIo {
+public:
+    explicit PipeIo(HANDLE pipe, HANDLE cancel = nullptr);
+    ~PipeIo();
+    PipeIo(const PipeIo&) = delete;
+    PipeIo& operator=(const PipeIo&) = delete;
+    bool WaitConnect();                                                             // Server: bis ein Client kommt
+    bool ReadMessage(std::wstring& text, DWORD timeoutMs, DWORD graceMs = 0);
+    bool WriteMessage(const std::wstring& text, DWORD timeoutMs, DWORD graceMs = 0);
+    void WaitClosed(DWORD timeoutMs, DWORD graceMs);                                // bis die Gegenseite schliesst
+private:
+    void Begin();
+    bool Finish(BOOL started, DWORD& bytes, unsigned long long deadline, DWORD graceMs);
+    HANDLE pipe_, cancel_, ev_;
+    OVERLAPPED ov_{};
+};
+
+// Ruft den Dienst auf. false + err bei Verbindungsfehler oder ERR-Antwort. timeoutMs gilt fuer den ganzen Aufruf:
+// Antwortet der Dienst nicht rechtzeitig, kehrt die Funktion trotzdem zurueck (der Auftrag laeuft evtl. weiter).
+// Bei false nennt GetLastError() den Verbindungsfehler (ERROR_TIMEOUT = keine Antwort), 0 = ERR-Antwort.
 bool PipeCall(const Message& req, Message& resp, std::wstring* err, DWORD timeoutMs = 5000);
+std::wstring PipeDeniedText();   // "Zugriff verweigert ...": diese Pipe bzw. diese Anfrage steht dem Aufrufer nicht zu
 bool ServiceReachable();
+// Laufwerke des Dienstes, die ein Image speichern, aushaengen, bevor er beendet wird: Ein Speicherfehler faellt so
+// auf, solange noch jemand reagieren kann. loseAnyway entscheidet, ob ein solcher Inhalt verloren gehen darf (leer =
+// nein). false = abgebrochen (Grund in err), die ausgehaengten Laufwerke sind wieder eingehaengt.
+bool UnmountBeforeStop(const std::function<bool(const std::wstring& why)>& loseAnyway, std::wstring& err);
+// Portable Instanz beenden (sie haengt ihre Laufwerke aus und speichert die Images) und warten, bis sie weg ist.
+// loseAnyway wie oben, je Laufwerk. false = sie laeuft noch (Grund in err)
+bool QuitHost(const std::function<bool(const std::wstring& why)>& loseAnyway, std::wstring& err);
+
+// Frist fuer Auftraege, die ein Image lesen oder schreiben (grosse Images auf langsamen Datentraegern)
+inline constexpr DWORD kJobTimeoutMs = 4 * 60 * 60 * 1000;
+
+// Zulaessige Werte
+inline constexpr unsigned long long kMinVolumeSize = 16ull << 20;   // 16 MB
+inline constexpr unsigned long long kMaxVolumeSize = 1ull << 50;    // 1024 TB
+inline constexpr unsigned kMaxAutoSaveMin = 366 * 24 * 60;          // ein Jahr
 
 // Einstellungen eines Laufwerks (Dienst-Konfiguration + Protokoll).
 struct VolumeConfig {
@@ -115,9 +156,12 @@ std::wstring Trim(const std::wstring& s);
 std::wstring Lower(std::wstring s);
 std::vector<std::wstring> Split(const std::wstring& s, wchar_t sep);
 std::wstring FormatSize(unsigned long long bytes);           // "1,50 GB" (De) bzw. "1.50 GB" (En)
-bool ParseSize(const std::wstring& text, unsigned long long& out); // "512M", "4G", "1,5 GB", reine Zahl = MB
+// "512M", "4G", "1,5 GB", reine Zahl = MB; false bei allem anderen und ueber kMaxVolumeSize
+bool ParseSize(const std::wstring& text, unsigned long long& out);
+std::wstring SizeInput(unsigned long long bytes, bool& gb);  // Zahl fuer ein Eingabefeld in MB bzw. GB, ParseSize liest sie bytegenau zurueck
+bool ParseCount(const std::wstring& text, unsigned long long max, unsigned long long& out);  // ganze Zahl bis max, sonst nichts
 std::wstring U64(unsigned long long v);
-unsigned long long ToU64(const std::wstring& s, unsigned long long def = 0);
+unsigned long long ToU64(const std::wstring& s, unsigned long long def = 0);   // nachsichtig, fuer eigene Werte
 bool ToBool(const std::wstring& s, bool def = false);
 std::wstring Win32Message(DWORD code);                       // Systemtext in der aktuellen Sprache, falls vorhanden
 const wchar_t* CompressName(int level);            // off, fast, normal, max
@@ -126,15 +170,25 @@ bool IsDriveLetterUsed(wchar_t letter);           // belegt, verbunden oder fuer
 bool IsRememberedNetworkLetter(wchar_t letter);   // HKCU\Network\<Buchstabe> (des aufrufenden Benutzers)
 bool ProcessIsAdmin();                            // erhoehte Administratorrechte oder SYSTEM
 
+// Laengster Text, den die INI-Funktionen von Windows zuverlaessig speichern (gemessen: 32767 Zeichen)
+inline constexpr size_t kIniMaxValue = 32000;
+
 // INI (UTF-16, liegt neben der EXE)
 struct Ini {
     std::wstring path;
     explicit Ini(std::wstring p);
     std::wstring Get(const wchar_t* sec, const wchar_t* key, const wchar_t* def = L"") const;
     unsigned long long GetU64(const wchar_t* sec, const wchar_t* key, unsigned long long def) const;
-    void Set(const wchar_t* sec, const wchar_t* key, const std::wstring& val) const;
-    void DeleteSection(const wchar_t* sec) const;
-    void DeleteKey(const wchar_t* sec, const wchar_t* key) const;
+    // Schreiben und Loeschen: false = nicht gespeichert, der bisherige Inhalt der Datei bleibt dann erhalten
+    // (Grund: GetLastError()). Apply uebernimmt mehrere Aenderungen ganz oder gar nicht.
+    struct Change {
+        std::wstring sec, key, val;
+        bool del = false;              // key loeschen; leerer key = ganzer Abschnitt
+    };
+    bool Apply(const std::vector<Change>& changes) const;
+    bool Set(const wchar_t* sec, const wchar_t* key, const std::wstring& val) const;
+    bool DeleteSection(const wchar_t* sec) const;
+    bool DeleteKey(const wchar_t* sec, const wchar_t* key) const;
     std::vector<std::wstring> Sections() const;
     std::vector<std::wstring> Keys(const wchar_t* sec) const;
 };

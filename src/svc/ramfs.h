@@ -61,12 +61,25 @@ struct Chunk {
     UINT8 skip = 0;                  // 1 = lohnt nicht, erst nach einer Aenderung erneut versuchen
     UINT8 algo = 0;                  // Verfahren der komprimierten Daten: 1 = LZ4, 2 = zstd
     UINT8 level = 0;                 // Stufe, fuer die der Block zuletzt bearbeitet wurde (1..3)
-    UINT64 cid = 0;                  // eindeutige Nummer des komprimierten Inhalts (Lese-Zwischenspeicher)
+    UINT64 cid = 0;                  // im ganzen Prozess eindeutige Nummer des komprimierten Inhalts (Lese-Zwischenspeicher)
 };
 
 struct NameLess {
     using is_transparent = void;
     bool operator()(std::wstring_view a, std::wstring_view b) const noexcept;
+};
+
+// Ergebnis von RamFs::LoadImage. Nur bei Damaged ist die Datei nachweislich defekt; in allen anderen
+// Faellen ist sie (vermutlich) in Ordnung und darf weder beiseitegelegt noch ueberschrieben werden.
+enum class ImageLoad {
+    Ok = 0,
+    Missing,       // Datei oder Ordner nicht gefunden
+    NotOpened,     // gesperrt, keine Rechte, Datentraeger nicht bereit ...
+    TooSmall,      // Laufwerk zu klein fuer den Inhalt
+    NoMemory,      // zu wenig Arbeitsspeicher
+    ReadError,     // Lesefehler des Datentraegers bzw. Netzwerks
+    Version,       // von einer neueren Programmversion
+    Damaged        // Aufbau, Pruefsumme oder Laenge falsch
 };
 
 struct Node;
@@ -102,6 +115,12 @@ struct Node {
     Node* Main() { return isStream ? parent : this; }
 };
 
+// Ein einzelnes Oeffnen. Der Treiber reicht den Eintrag (UserContext2) bis zum Close durch. Weist er den
+// Zugriff nach unserem Open doch noch ab (Datei anderweitig gesperrt), kommt nur Close, kein Cleanup.
+struct OpenRef {
+    bool counted = true;             // zaehlt noch als offener Handle
+};
+
 struct ParsedPath {
     std::vector<std::wstring_view> comps;
     std::wstring_view stream;
@@ -119,6 +138,7 @@ public:
     FsStats Stats();
     bool Resize(unsigned long long newCapacity, std::wstring& err);
     std::wstring Label();
+    void SetLabel(std::wstring label) noexcept;   // sofort sichtbar, hoechstens 32 Zeichen
     // Von Programmen offen gehaltene Handles (ohne Datei-Objekte, die nur der Windows-Cache haelt)
     unsigned long long OpenHandles() const { return userHandles_.load(); }
     // Windows-Cache des Laufwerks zurueckschreiben (vor dem Speichern eines Images); false = nicht moeglich
@@ -130,11 +150,9 @@ public:
     // Ordner anlegen (relativer Pfad, z. B. "Temp" oder "Temp\Sub"), vor oder nach dem Einhaengen.
     bool EnsureFolder(const std::wstring& relPath);
 
-    // Image (image.cpp). LoadImage: *notOpened = true, wenn die Datei gar nicht geoeffnet werden konnte
-    // (gesperrt, keine Rechte) - dann ist sie nicht beschaedigt und darf weder beiseitegelegt noch
-    // spaeter ueberschrieben werden.
+    // Image (image.cpp). openErr: Windows-Fehlercode, wenn die Datei nicht geoeffnet werden konnte.
     bool SaveImage(const std::wstring& path, bool compress, std::wstring& err);
-    bool LoadImage(const std::wstring& path, std::wstring& err, bool* notOpened = nullptr);
+    ImageLoad LoadImage(const std::wstring& path, std::wstring& err, DWORD* openErr = nullptr);
 
     // Quellordner kopieren (import.cpp), vor dem Einhaengen. err enthaelt ggf. eine Warnung.
     struct ImportStats { unsigned long long files = 0, dirs = 0, bytes = 0, skipped = 0; };
@@ -148,17 +166,37 @@ private:
     void Ref(Node* n) { n->refs.fetch_add(1, std::memory_order_relaxed); }
     void Unref(Node* n);
     void FreeNode(Node* n);
+    // Neuer Knoten bis zu seinem Link: Scheitert vorher eine Allokation, gibt der Destruktor ihn wieder frei
+    struct FreshNode {
+        RamFs& fs;
+        Node* n;
+        ~FreshNode() { if (n) { n->parent = nullptr; fs.FreeNode(n); } }
+        Node* operator->() const { return n; }
+        Node* LinkTo(Node* parent) { fs.Link(parent, n); Node* r = n; n = nullptr; return r; }
+    };
+    // Eintrag fuer ein Oeffnen: scheitert es, gibt der Destruktor ihn wieder frei. Er liegt im eigenen Heap,
+    // damit das Aushaengen auch die Eintraege freigibt, zu denen der Treiber kein Close mehr meldet.
+    struct FreshRef {
+        RamFs& fs;
+        OpenRef* r;
+        explicit FreshRef(RamFs& f);
+        FreshRef(const FreshRef&) = delete;
+        FreshRef& operator=(const FreshRef&) = delete;
+        ~FreshRef() { if (r) HeapFree(fs.heap_, 0, r); }
+        void Give(Node* n, PVOID* pctx);       // geoeffnet: Knoten und Eintrag an den Treiber uebergeben
+    };
     void Link(Node* parent, Node* n);          // in Ordner bzw. Streamliste einhaengen
     void Unlink(Node* n);                      // aushaengen (mit Streams)
     void ReleaseData(Node* n);
     NTSTATUS Find(const ParsedPath& pp, Node** node, Node** parent);
     static void FillInfo(Node* n, FSP_FSCTL_FILE_INFO* fi);
-    bool Charge(Node* n, UINT64 newAlloc);
+    bool Charge(Node* n, UINT64 newAlloc, UINT64 credit = 0);   // credit: Belegung, die der Aufrufer gleich danach freigibt
     NTSTATUS SetSize(Node* n, UINT64 newSize, bool setAlloc);
-    void Truncate(Node* n, UINT64 newSize);
+    NTSTATUS Truncate(Node* n, UINT64 newSize);        // bei einem Fehler bleibt die Datei unveraendert
+    void FreeChunksFrom(Node* n, size_t keep);         // Bloecke ab Nummer keep freigeben
     void FreeData(Node* n);
     NTSTATUS EnsureRange(Node* n, UINT64 off, UINT64 end);
-    void ReadRange(Node* n, UINT64 off, UINT8* dst, size_t len);
+    NTSTATUS ReadRange(Node* n, UINT64 off, UINT8* dst, size_t len);
     NTSTATUS WriteRange(Node* n, UINT64 off, const UINT8* src, size_t len);
     UINT8* AllocBlock(size_t cap);
     void FreeBlock(UINT8* p, size_t cap);
@@ -168,8 +206,8 @@ private:
     void EnqueueCompress(Node* n, bool immediate);
     void EnqueueAll();
     void CompressorLoop();
-    void CompressNode(Node* n, void* fastState, void* hcState, void* zctx, std::vector<char>& out);
-    static bool Unpack(const Chunk& c, UINT8* dst, size_t cap);
+    void CompressNode(Node* n, void* fastState, void* hcState, void* zctx);
+    static NTSTATUS Unpack(const Chunk& c, UINT8* dst, size_t cap);
     void DropCompressed(Chunk& c, size_t cap);
     std::vector<UINT8> InheritedFolderSd(Node* parent) { return InheritedSd(parent, true); }
     std::vector<UINT8> InheritedSd(Node* parent, bool isDir);
@@ -181,17 +219,21 @@ private:
     // kRefreshKeepCacheMin per SetBasicInfo ohne Aenderung plus Ordner-Benachrichtigung (Cache bleibt).
     void QueueNotify(Node* n);
     bool RefreshMetadata(const std::wstring& path);  // Metadaten im Treiber auffrischen, Cache behalten
-    void NotifierLoop();
+    void NotifierLoop(std::vector<UINT8>& buf, std::vector<UINT8>& one);
     std::wstring NotifyPath(Node* n);          // unter tree_; ohne Namensnormalisierung in Grossbuchstaben
 
     // Image-Hilfen (image.cpp)
     struct ImageWriter;
     struct ImageReader;
+    ImageLoad LoadRecords(ImageReader& r, std::wstring& err);
     bool WriteNodeRec(ImageWriter& w, Node* n, const std::wstring& rel, std::wstring& err);
     bool SaveTree(ImageWriter& w, Node* dir, const std::wstring& rel, std::wstring& err);
 
     // WinFsp-Rueckrufe
     static RamFs* Self(FSP_FILE_SYSTEM* fs) { return (RamFs*)fs->UserContext; }
+    // Dateikontext (UmFileContextIsFullContext): UserContext = Knoten, UserContext2 = Eintrag dieses Oeffnens
+    static Node* NodeOf(PVOID ctx) { return (Node*)(UINT_PTR)((FSP_FSCTL_TRANSACT_FULL_CONTEXT*)ctx)->UserContext; }
+    static OpenRef* RefOf(PVOID ctx) { return (OpenRef*)(UINT_PTR)((FSP_FSCTL_TRANSACT_FULL_CONTEXT*)ctx)->UserContext2; }
     static NTSTATUS GetVolumeInfo(FSP_FILE_SYSTEM*, FSP_FSCTL_VOLUME_INFO*);
     static NTSTATUS SetVolumeLabel(FSP_FILE_SYSTEM*, PWSTR, FSP_FSCTL_VOLUME_INFO*);
     static NTSTATUS GetSecurityByName(FSP_FILE_SYSTEM*, PWSTR, PUINT32, PSECURITY_DESCRIPTOR, SIZE_T*);
@@ -239,7 +281,6 @@ private:
     std::atomic<unsigned long long> used_{ 0 };     // Summe der Belegungsgroessen
     std::atomic<unsigned long long> memory_{ 0 };   // tatsaechlich belegter Speicher
     std::atomic<unsigned long long> files_{ 0 }, dirs_{ 0 };
-    std::atomic<unsigned long long> openHandles_{ 0 };   // offene Kontexte (bis Close)
     std::atomic<unsigned long long> userHandles_{ 0 };   // offene Handles (bis Cleanup)
     std::atomic<unsigned long long> nextIndex_{ 1 };
     std::atomic<long> reparseCount_{ 0 };
@@ -248,7 +289,7 @@ private:
     // Komprimierer (eigener Thread je Laufwerk)
     std::atomic<int> compLevel_{ 0 };
     std::atomic<unsigned long long> compRaw_{ 0 }, compStored_{ 0 };
-    std::atomic<unsigned long long> compSerial_{ 0 };
+    std::vector<char> compIn_, compOut_;   // Puffer des Komprimierers (schon beim Anlegen reserviert)
     std::thread compThread_;
     std::mutex qMu_;
     std::condition_variable qCv_;
@@ -265,5 +306,6 @@ private:
 };
 
 bool ParsePath(PCWSTR path, ParsedPath& out);
+std::wstring LongPath(const std::wstring& p);   // Pfad mit \\?\ fuer mehr als MAX_PATH Zeichen (import.cpp)
 
 } // namespace rdb

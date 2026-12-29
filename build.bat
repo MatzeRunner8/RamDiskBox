@@ -18,11 +18,11 @@ rem ---- Dienst (mit LZ4, BSD-2, src\third_party\lz4) ----
 rc /nologo /fo build\obj\svc\svc.res src\svc\svc.rc || exit /b 1
 cl /nologo /c /O2 /W3 /MT /Zi /Fobuild\obj\svc\ /Fdbuild\obj\svc\ src\third_party\lz4\lz4.c src\third_party\lz4\lz4hc.c || exit /b 1
 rem ---- zstd 1.5.7 (BSD-3, src\third_party\zstd), ohne Assembler und Legacy-Formate ----
-if not exist build\obj\svc\zstd mkdir build\obj\svc\zstd
-if not exist build\obj\svc\zstd\zstd_compress.obj (
-   cl /nologo /c /O2 /W1 /MT /Zi /DZSTD_DISABLE_ASM /DZSTD_LEGACY_SUPPORT=0 /Fobuild\obj\svc\zstd\ /Fdbuild\obj\svc\zstd\ ^
-      src\third_party\zstd\common\*.c src\third_party\zstd\compress\*.c src\third_party\zstd\decompress\*.c || exit /b 1
-)
+rem Immer vollstaendig neu: geaenderte Quellen und Header wirken sofort, fehlende oder alte Objektdateien bleiben nicht liegen.
+if exist build\obj\svc\zstd rmdir /s /q build\obj\svc\zstd
+mkdir build\obj\svc\zstd || exit /b 1
+cl /nologo /c /O2 /W1 /MT /MP /Zi /DZSTD_DISABLE_ASM /DZSTD_LEGACY_SUPPORT=0 /Fobuild\obj\svc\zstd\ /Fdbuild\obj\svc\zstd\ ^
+   src\third_party\zstd\common\*.c src\third_party\zstd\compress\*.c src\third_party\zstd\decompress\*.c || exit /b 1
 cl %CFLAGS% /I"%WINFSP%\inc" /Fobuild\obj\svc\ /Fdbuild\obj\svc\ /Fe"build\bin\RamDiskBoxSvc.exe" ^
    src\svc\main.cpp src\svc\host.cpp src\svc\ramfs.cpp src\svc\image.cpp src\svc\import.cpp src\svc\defender.cpp src\svc\shares.cpp src\common\common.cpp ^
    build\obj\svc\lz4.obj build\obj\svc\lz4hc.obj build\obj\svc\zstd\*.obj build\obj\svc\svc.res ^

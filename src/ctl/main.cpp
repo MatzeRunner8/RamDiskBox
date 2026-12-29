@@ -58,7 +58,7 @@ static void Usage()
           L"Dienst-Einstellungen", L"service settings" },
         { L"status", L"status",
           L"läuft der Dienst?", L"is the service running?" },
-        { L"quit", L"quit",
+        { L"quit [discard]", L"quit [discard]",
           L"portable Instanz beenden (speichert Images)", L"stop the portable instance (saves images)" },
     };
     size_t w = 0;
@@ -78,7 +78,9 @@ static void Usage()
         L"          source=D:\\Vorlage   (Ordner beim Einhängen kopieren, wenn kein Image geladen wird)\n"
         L"          avexclude   (vom Defender-Echtzeitschutz ausnehmen, nur Dienstmodus; weniger Schutz)\n"
         L"          noload  nosave  nocompress  noauto  nontfs  nocache  wipe  nomount\n"
-        L"          (für update auch: load save compress auto ntfs cache nowipe noavexclude)\n"
+        L"          (für update auch: load save compress auto ntfs cache nowipe noavexclude,\n"
+        L"          letter=S   (neuer Buchstabe, nur im ausgehängten Zustand))\n"
+        L"force = auch bei offenen Dateien; discard = Inhalt verwerfen, Image nicht speichern\n"
         L"Sprache: RDB_LANG=de|en (Standard: Windows-Anzeigesprache)\n",
         L"Size: e.g. 512M, 4G, 1.5G (no unit = MB)\n"
         L"Options: label=Name  folders=Temp;Cache  image=C:\\RAMDisk\\R.img  autosave=minutes\n"
@@ -86,7 +88,9 @@ static void Usage()
         L"         source=D:\\Template   (folder copied on mount when no image is loaded)\n"
         L"         avexclude   (exclude from Defender real-time protection, service mode only; less protection)\n"
         L"         noload  nosave  nocompress  noauto  nontfs  nocache  wipe  nomount\n"
-        L"         (update also accepts: load save compress auto ntfs cache nowipe noavexclude)\n"
+        L"         (update also accepts: load save compress auto ntfs cache nowipe noavexclude,\n"
+        L"         letter=S   (new letter, only while unmounted))\n"
+        L"force = even with open files; discard = throw the contents away, do not save the image\n"
         L"Language: RDB_LANG=de|en (default: Windows display language)\n");
     Out(s);
 }
@@ -102,7 +106,22 @@ static bool ApplyOptions(VolumeConfig& c, int argc, wchar_t** argv, int start, s
             if (k == L"label") c.label = v.substr(0, 32);
             else if (k == L"folders") c.folders = v;
             else if (k == L"image") c.image = v;
-            else if (k == L"autosave") c.autoSaveMin = (unsigned)ToU64(v);
+            else if (k == L"autosave") {
+                unsigned long long m = 0;
+                if (!Trim(v).empty() && !ParseCount(v, kMaxAutoSaveMin, m)) {
+                    err = TrF(L"autosave= erwartet ganze Minuten von 0 (aus) bis %u.", L"autosave= expects whole minutes from 0 (off) to %u.", kMaxAutoSaveMin);
+                    return false;
+                }
+                c.autoSaveMin = (unsigned)m;
+            }
+            else if (k == L"letter" && noMount == nullptr) {   // nur update
+                std::wstring t = Trim(v);
+                if (t.empty() || t.size() > 2 || !iswalpha(t[0]) || (t.size() == 2 && t[1] != L':')) {
+                    err = Tr(L"Ungültiger Laufwerksbuchstabe: ", L"Invalid drive letter: ") + v;
+                    return false;
+                }
+                c.letter = (wchar_t)towupper(t[0]);
+            }
             else if (k == L"source") c.source = v;
             else if (k == L"compress") {
                 c.compress = ParseCompress(v, -1);
@@ -142,8 +161,15 @@ static bool ApplyOptions(VolumeConfig& c, int argc, wchar_t** argv, int start, s
 static bool Call(const Message& req, Message& resp)
 {
     std::wstring err;
-    if (!PipeCall(req, resp, &err, 600000)) {
+    if (!PipeCall(req, resp, &err, req.cmd == L"LIST" ? 30000 : kJobTimeoutMs)) {
         Out(Tr(L"Fehler: ", L"Error: ") + err + L"\n");
+        // Was der Benutzer jetzt tun kann (Exitcode bleibt 1)
+        if (ToU64(resp.Get(L"open")) > 0)
+            Out(Tr(L"Mit „force“ trotzdem fortfahren: Programme verlieren dann den Zugriff auf ihre offenen Dateien.\n",
+                   L"Use \"force\" to continue anyway: programs then lose access to their open files.\n"));
+        else if (resp.Get(L"savefailed") == L"1")
+            Out(Tr(L"Es wurde nichts verworfen. Nach dem Beheben der Ursache erneut versuchen, oder mit „discard“ ohne Speichern fortfahren (der Inhalt geht verloren).\n",
+                   L"Nothing was discarded. Fix the cause and try again, or use \"discard\" to continue without saving (the contents are lost).\n"));
         return false;
     }
     if (!resp.Get(L"warning").empty()) Out(Tr(L"Hinweis: ", L"Note: ") + resp.Get(L"warning") + L"\n");
@@ -227,6 +253,9 @@ static int CmdList()
             line += ToBool(g(L"avactive")) ? Tr(L" (aktiv)", L" (active)") : Tr(L" (nicht aktiv)", L" (not active)");
         }
         if (!g(L"lastsave").empty()) line += Tr(L"\n    Zuletzt gespeichert: ", L"\n    Last saved: ") + DisplayTime(g(L"lastsave"));
+        if (!g(L"shares").empty()) line += Tr(L"\n    Freigaben: ", L"\n    Shares: ") + g(L"shares");
+        if (!g(L"shareswaiting").empty())
+            line += Tr(L"\n    Freigaben, noch nicht wiederhergestellt: ", L"\n    Shares not restored yet: ") + g(L"shareswaiting");
         if (!g(L"lasterror").empty()) line += Tr(L"\n    Hinweis: ", L"\n    Note: ") + g(L"lasterror");
         Out(line + L"\n");
     }
@@ -293,8 +322,18 @@ int wmain(int argc, wchar_t** argv)
         std::wstring err;
         if (!FindVolume(L, c, err)) return Fail(err);
         if (!ApplyOptions(c, argc, argv, 3, err, nullptr)) return Fail(err);
+        if (c.letter != L) {
+            if (IsRememberedNetworkLetter(c.letter))
+                return Fail(TrF(L"Laufwerk %c: ist für ein (getrenntes) Netzlaufwerk reserviert.", L"Drive %c: is reserved for a (disconnected) network drive.", c.letter));
+            // Der Dienst lehnt das auch ab, aber erst ab der Version nach 1.7.4: Aeltere kennen from= nicht und gaeben
+            // dem anderen Laufwerk diese Einstellungen samt Image.
+            VolumeConfig other;
+            if (FindVolume(c.letter, other, err))
+                return Fail(TrF(L"Für %c: gibt es bereits ein RAM-Laufwerk.", L"A RAM drive for %c: already exists.", c.letter));
+        }
         req.cmd = L"UPDATE";
         req.args = c.ToKV();
+        req.args[L"from"] = std::wstring(1, L);
         if (!Call(req, resp)) return 1;
         Out(Tr(L"Einstellungen gespeichert.\n", L"Settings saved.\n"));
         return 0;
@@ -348,9 +387,13 @@ int wmain(int argc, wchar_t** argv)
     }
     if (cmd == L"quit") {
         req.cmd = L"QUIT";
+        if (argc > 2) {
+            if (Lower(argv[2]) != L"discard") return Fail(Tr(L"Unbekannte Option: ", L"Unknown option: ") + std::wstring(argv[2]));
+            req.args[L"discard"] = L"1";
+        }
         if (!Call(req, resp)) return 1;
-        Out(Tr(L"Portable Instanz wird beendet (Images werden gespeichert).\n",
-               L"Portable instance is shutting down (images are being saved).\n"));
+        Out(Tr(L"Portable Instanz wird beendet, die Laufwerke sind ausgehängt.\n",
+               L"Portable instance is shutting down, the drives are unmounted.\n"));
         return 0;
     }
     if (cmd == L"settings") {
