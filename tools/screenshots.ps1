@@ -1,6 +1,7 @@
 # Bildschirmfotos fuer die READMEs: Testinstanz (RDB_INSTANCE=dev) mit Beispiel-Laufwerken X:, Y:, Z:
-# (nur freie Buchstaben; ohne persoenliche Pfade). Aufruf: tools\screenshots.ps1 [-Out Ordner] [-Setup]
-param([string]$Out = "", [switch]$Setup, [string[]]$Langs = @('de', 'en'))
+# (nur freie Buchstaben; ohne persoenliche Pfade). Aufruf: tools\screenshots.ps1 [-Out Ordner] [-Setup] [-OnlySetup]
+# -OnlySetup nimmt nur das Setup-Fenster auf und bindet keine Laufwerke ein.
+param([string]$Out = "", [switch]$Setup, [switch]$OnlySetup, [string[]]$Langs = @('de', 'en'))
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $Out) { $Out = "$root\docs\screenshots" }
@@ -53,6 +54,33 @@ function StartGui($lang, $theme) {
     Start-Sleep -Seconds 3
 }
 
+# Setup-Fenster wie bei der Erstinstallation: Eine Kopie sucht die vorhandene Installation unter einem Schluessel, den es
+# nicht gibt (gleich langer Name). Das Fenster wird nur geoeffnet und abgebrochen.
+function ShotSetup($lang) {
+    $src = "$root\build\RamDiskBox-Setup.exe"
+    $ver = (Get-Item $src).VersionInfo
+    $v = "$($ver.FileMajorPart).$($ver.FileMinorPart).$($ver.FileBuildPart)"
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ("rdb-setup-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $dir | Out-Null
+    $exe = Join-Path $dir 'RamDiskBox-Setup.exe'
+    $latin = [Text.Encoding]::GetEncoding(28591)
+    $key = $latin.GetString([Text.Encoding]::Unicode.GetBytes('\Uninstall\RamDiskBox' + [char]0))
+    $none = $latin.GetString([Text.Encoding]::Unicode.GetBytes('\Uninstall\RamDiskBo_' + [char]0))
+    $bytes = $latin.GetString([IO.File]::ReadAllBytes($src))
+    if (-not $bytes.Contains($key)) { throw "Registrierungsschluessel im Setup nicht gefunden" }
+    [IO.File]::WriteAllBytes($exe, $latin.GetBytes($bytes.Replace($key, $none)))
+    $env:RDB_LANG = $lang
+    $p = Start-Process $exe -PassThru
+    $t = if ($lang -eq 'de') { "RamDiskBox $v $([char]0x2013) Setup" } else { "RamDiskBox $v Setup" }
+    $d = WaitWnd "#32770" $t
+    Start-Sleep -Milliseconds 800
+    if ($d -ne [IntPtr]::Zero) { Shot $d "$Out\setup-$lang.png"; [RS]::PostMessageW($d, 0x0111, [IntPtr]2, [IntPtr]0) | Out-Null }
+    if (-not $p.WaitForExit(5000)) { Stop-Process -Id $p.Id -Force; $p.WaitForExit(3000) | Out-Null }
+    Remove-Item -LiteralPath $exe -Force; Remove-Item -LiteralPath $dir -Force
+}
+
+if ($OnlySetup) { foreach ($lang in $Langs) { ShotSetup $lang }; return }
+
 # Hintergrundprozess und Beispiel-Laufwerke
 foreach ($l in 'X', 'Y', 'Z') { if ((Get-PSDrive -PSProvider FileSystem).Name -contains $l) { throw "$($l): ist belegt" } }
 & $ctl quit 2>$null | Out-Null; Start-Sleep -Seconds 2
@@ -82,14 +110,7 @@ foreach ($lang in $Langs) {
     StartGui $lang 'light'
     Shot (MainWnd) "$Out\main-light-$lang.png"
     if ($Setup) {
-        $p = Start-Process "$root\build\RamDiskBox-Setup.exe" -PassThru
-        $ver = (Get-Item "$root\build\RamDiskBox-Setup.exe").VersionInfo
-        $v = "$($ver.FileMajorPart).$($ver.FileMinorPart).$($ver.FileBuildPart)"
-        $t = if ($lang -eq 'de') { "RamDiskBox $v $([char]0x2013) Setup" } else { "RamDiskBox $v Setup" }
-        $d = WaitWnd "#32770" $t
-        Start-Sleep -Milliseconds 800
-        if ($d -ne [IntPtr]::Zero) { Shot $d "$Out\setup-$lang.png"; [RS]::PostMessageW($d, 0x0111, [IntPtr]2, [IntPtr]0) | Out-Null }
-        $p.WaitForExit(5000) | Out-Null
+        ShotSetup $lang
     }
 }
 $m = MainWnd
